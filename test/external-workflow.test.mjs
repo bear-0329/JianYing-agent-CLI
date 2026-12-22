@@ -108,7 +108,7 @@ test('validateOperations accepts the three structured operations and normalizes 
   assert.equal(ops[2].text, '标题');
   for (const bad of [
     undefined, [], 'x', [null], [{}],
-    [{ type: 'add_audio', path: video }],
+    [{ type: 'invalid_op', path: video }],
     [{ type: 'add_video', path: 'relative.mp4' }],
     [{ type: 'add_video', path: video, extra: 1 }],
     [{ type: 'add_video', path: join(video, 'missing.mp4') }],

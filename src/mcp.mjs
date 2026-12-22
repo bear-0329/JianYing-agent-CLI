@@ -9,7 +9,8 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BlueprintKitError } from './errors.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
-import { validateOperations, runDirectEditTask, runDirectCreateEditAndExport } from './external-workflow.mjs';
+import { timelineSchemas, checkSchema, searchSchema, inspectSchema } from './timeline-schema.mjs';
+import { queryDraft, validateOperations, runDirectEditTask, runDirectCreateEditAndExport } from './external-workflow.mjs';
 
 export const SERVER_NAME = 'jianying-mcp';
 export const SERVER_VERSION = '0.4.0';
@@ -21,15 +22,12 @@ export const EXPORT_FRAME_RATES = [23.976, 23.98, 24, 25, 29.97, 30, 50, 59.94, 
 export const EXPORT_OUTPUTS = ['video', 'audio', 'gif', 'subtitle'];
 
 const SERVER_INSTRUCTIONS = [
-  'JianYing Agent CLI MCP server (macOS + JianYing Pro 12 running).',
-  'Tools operate on real JianYing drafts: jianying_create_draft, jianying_get_preview_state, jianying_edit_task,',
-  'jianying_export, jianying_run_create_edit_and_export.',
-  'Editing is done by YOUR agent: jianying_edit_task / jianying_run_create_edit_and_export apply structured operations',
-  '(add_video, add_image, add_text) directly through the local native videoeditor-service runtime. They do NOT call',
-  'POST /editor/task or the built-in Studio Agent and consume no JianYing agent credits or LLM quota.',
-  'Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
-  'All tool results are JSON text content: {ok:true,...} on success, or isError:true with {ok:false,code,message}.',
-  'All file and output directory paths must be absolute. BlueprintKit/lyra-cli shadow tools are intentionally not exposed.',
+  'JianYing Agent CLI for macOS and JianYing Pro 12. Uses the local videoeditor-service and does NOT call Studio Agent.',
+  'Close the target draft before editing, inspecting or searching. Use openAfter:false to keep editing.',
+  'Use jianying_search_assets for tone or transition IDs. Use jianying_inspect_timeline before editing existing clips.',
+  'add_srt with voiceId or speak_subtitles invokes native online text narration. Only use with authorized text.',
+  'Results are JSON text with ok:true or isError:true with ok:false, code and message.',
+  'Use absolute local paths. Operations commit sequentially. Inspect partial edits before retrying.',
 ].join(' ');
 
 function s(description, extra = {}) {
@@ -89,11 +87,12 @@ const OPERATION_SCHEMA = {
       required: ['type', 'text'],
       additionalProperties: false,
     },
+    ...timelineSchemas,
   ],
 };
 const OPERATIONS_SCHEMA = {
   type: 'array',
-  description: '按顺序执行的结构化编辑操作（1–50 项）：add_video 添加主轨视频、add_image 叠加透明 PNG 贴图、add_text 写入绝对布局文字。 / Ordered structured edit operations (1–50 items): add_video (main track video), add_image (transparent PNG overlay), add_text (absolute-layout text).',
+  description: '依次执行 1–50 个操作。建议先添加主轨素材。 / Ordered operations, 1–50. Seed the main track first.',
   items: OPERATION_SCHEMA,
   minItems: 1,
   maxItems: 50,
@@ -250,7 +249,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'jianying_edit_task',
-    description: '【外部 Agent 直接编辑；不调用剪映内置 Studio Agent，不消耗 Agent 积分/模型】用原生 videoeditor-service 运行时把结构化编辑操作（add_video / add_image / add_text）直接落盘到真实草稿；要求目标草稿当前未在剪映编辑器中打开，完成后可选打开草稿并返回 preview 状态。 / Direct external-agent editing of a real draft via the native videoeditor-service runtime (NOT the built-in Studio Agent; no LLM/credits). Applies structured operations (add_video / add_image / add_text) to a draft that is currently closed in the editor, then optionally opens it and returns its preview state. Returns {projectId, draftDir, edit, opened, preview}.',
+    description: '直接编辑已关闭的剪映草稿，支持视频、画布、图片、文字、音轨、关键帧、转场、SRT 和已有字幕配音。逐项写入，默认完成后打开。原生朗读可能联网处理正文。 / Edit a closed draft directly without Studio Agent. Native narration may send text to JianYing.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -315,7 +314,7 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'jianying_run_create_edit_and_export',
-    description: '【外部 Agent 一站式；不调用剪映内置 Studio Agent，不消耗 Agent 积分/模型】新建草稿 → 原生 videoeditor-service 运行时直接应用结构化编辑操作并落盘 → 在剪映中打开 → 校验 preview.durationUs > 0 → 导出 MP4 并轮询完成。 / One-call external-agent pipeline: create a new draft, apply structured operations (add_video / add_image / add_text) directly via the native videoeditor-service runtime (no built-in agent/credits), open it in JianYing, verify a non-empty timeline, then export MP4 and wait for completion. Returns {created, projectId, draftDir, edit, opened, preview, export, elapsedMs}.',
+    description: '建草稿、直接编辑并导出视频。支持 set_canvas、add_audio、add_keyframes、add_transition、add_srt 和 speak_subtitles。字幕配音可能联网。 / Create, edit, preview and export a draft. Native narration may use online services.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -346,6 +345,17 @@ export const TOOL_DEFINITIONS = [
       }
     },
   },
+  ...[
+    ['jianying_search_assets', searchSchema, '搜索剪映自带音色 tone 或转场 transition，返回精确 resourceId 字符串。需提供已关闭的草稿 projectId。 / Search voices or transitions in a closed draft session.'],
+    ['jianying_inspect_timeline', inspectSchema, '读取已关闭草稿的片段 ID、分组序号、时间、字幕配音关联、转场及关键帧。 Inspect the timeline of a closed draft.'],
+  ].map(([name, inputSchema, description]) => ({
+    name, inputSchema, description,
+    async handler(args, client, context) {
+      try { checkSchema(inputSchema, args, 'arguments'); }
+      catch (e) { throw invalidArguments(e.message); }
+      return queryDraft(args, client, context);
+    },
+  })),
 ];
 
 const TOOLS_BY_NAME = new Map(TOOL_DEFINITIONS.map(({ name, description, inputSchema }) => [name, { name, description, inputSchema }]));
@@ -379,6 +389,9 @@ function isPlainObject(value) {
  * `client` is injectable for tests; defaults to a real NativeBridgeClient.
  */
 export function createMcpHandler({ client = new NativeBridgeClient(), version = SERVER_VERSION, runtimeFactory, runtimeOptions, workflowOptions = {} } = {}) {
+  // Each stdio process owns one native service endpoint and editor. Never
+  // let a second request replace the first request's socket or working copy.
+  let activeTool;
   async function handleMessage(message) {
     if (Array.isArray(message)) {
       if (message.length === 0) return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } };
@@ -421,12 +434,18 @@ export function createMcpHandler({ client = new NativeBridgeClient(), version = 
         }
         const tool = TOOL_DEFINITIONS.find((entry) => entry.name === params.name);
         if (!tool) return { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown tool: ${params.name}` } };
+        const exclusive = tool.name !== 'jianying_get_preview_state';
+        if (exclusive && activeTool) return { jsonrpc: '2.0', id, result: toolErrorResult(
+          new BlueprintKitError('NATIVE_EDITOR_BUSY', activeTool + ' is still running. Wait for it before retrying.')) };
+        if (exclusive) activeTool = tool.name;
         try {
           const output = await tool.handler(params.arguments ?? {}, client, { runtimeFactory, runtimeOptions, workflowOptions });
           return { jsonrpc: '2.0', id, result: toolSuccessResult(output) };
         } catch (error) {
           // Tool execution failures are MCP tool results, never process crashes.
           return { jsonrpc: '2.0', id, result: toolErrorResult(error) };
+        } finally {
+          if (exclusive) activeTool = undefined;
         }
       }
       return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };

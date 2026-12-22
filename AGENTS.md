@@ -6,11 +6,11 @@
 
 核心分层（务必遵守）：
 
-- **直接外部编辑（默认、推荐）**：`src/draft-runtime.mjs` 的 `DraftRuntimeClient` + `src/external-workflow.mjs` 的 `editDraftDirect` / `runDirectEditTask` / `runDirectEditAndExport` / `runDirectCreateEditAndExport`。直接驱动剪映自带的本地 `videoeditor-service`（Unix socket JSONL，`player/create`/`load`、`edit/syncBlueprint`、`edit/runLyraCommand`、`edit/applyBlueprintTarget`、`draft/writeFile`），对真实草稿写入结构化操作（`add_video` / `add_image` / `add_text`），**不调用 `POST /editor/task`、不经过剪映内置 Studio Agent、不消耗 Agent 积分/模型**。目标草稿在编辑期间必须未在剪映编辑器中打开；工作流落盘后再打开它做 preview 校验与导出。
+- **直接外部编辑（默认、推荐）**：`src/draft-runtime.mjs` 的 `DraftRuntimeClient` + `src/external-workflow.mjs` 的 `editDraftDirect` / `runDirectEditTask` / `runDirectEditAndExport` / `runDirectCreateEditAndExport`。直接驱动剪映自带的本地 `videoeditor-service`（Unix socket JSONL，`player/create`/`load`、`edit/syncBlueprint`、`edit/runLyraCommand`、`edit/applyBlueprintTarget`、`draft/writeFile`），对真实草稿写入结构化操作（含 `add_video`、`add_image`、`add_text` 和时间线扩展操作），**不调用 `POST /editor/task`、不经过剪映内置 Studio Agent、不消耗 Agent 积分/模型**。目标草稿在编辑期间必须未在剪映编辑器中打开；工作流落盘后再打开它做 preview 校验与导出。
 - `NativeBridgeClient`（`src/native-bridge.mjs`）：真实草稿创建、打开、preview 读取、导出，以及为兼容保留的内置 Studio 编辑方法（`submitEditTask` / `waitForEditTask` / `runEditAndExport` / `runCreateEditAndExport`）。**MCP 与 CLI 已不再调用这些内置 Agent 方法**；新代码不要用它们做默认编辑路径。导出前必须让编辑器时间线有内容（`preview.durationUs > 0`）。
 - `BlueprintKit`（`src/blueprint-kit.mjs`）：蓝图层护栏与模板（`err_code` + 回读、主轨 seed、绝对布局文字模板、透明 PNG 贴图导入/叠加）。它只写 lyra shadow/workspace，**不能**让剪映编辑器 UI 看到内容，不能单独作为导出前最终落盘；且需在已授权 `lyra-cli` 的宿主 shell 中运行（裸终端 `-100015`）。辅助 CLI 命令保留，但不是编辑主路径。
 - `src/cli.mjs` 是薄 CLI 外皮：`jianying-blueprint-kit <command>` 输出 JSON；成功/失败以返回码与错误 `code` 为准。`edit-task` / `run-export` / `run-create-export` 接受 `--operations '<json>'` 或 `--ops-file <path>`（不再接受 `--prompt`）。
-- `src/mcp.mjs`（`jianying-mcp`）是薄 MCP stdio 外皮（零依赖 JSON-RPC 2.0）：只暴露 5 个真实草稿工具 `jianying_create_draft`、`jianying_get_preview_state`、`jianying_edit_task`、`jianying_export`、`jianying_run_create_edit_and_export`，不暴露 BlueprintKit 工具；编辑类工具参数是结构化 `operations`，由调用方 Agent 决策、由本机原生运行时执行。工具失败返回 `{isError:true, content:[{type:"text", text:"{\"ok\":false,\"code\":...,\"message\":...}"}]}`，进程不崩溃。
+- `src/mcp.mjs`（`jianying-mcp`）是薄 MCP stdio 外皮（零依赖 JSON-RPC 2.0）：只暴露 7 个真实草稿工具 `jianying_create_draft`、`jianying_get_preview_state`、`jianying_edit_task`、`jianying_export`、`jianying_run_create_edit_and_export`、`jianying_search_assets`、`jianying_inspect_timeline`，不暴露 BlueprintKit 工具；编辑类工具参数是结构化 `operations`，由调用方 Agent 决策、由本机原生运行时执行。工具失败返回 `{isError:true, content:[{type:"text", text:"{\"ok\":false,\"code\":...,\"message\":...}"}]}`，进程不崩溃。
 
 快速入口：
 
@@ -40,6 +40,6 @@ jianying-blueprint-kit run-create-export --name "AI成片" \
   --directory /abs/out --title demo --resolution 480P --format MP4 --frame-rate 30 --outputs video
 ```
 
-操作列表（1–50 项，按顺序执行）：`add_video {path}` 主轨完整视频；`add_image {path,startMs?,durationMs?}` multi 轨透明 PNG/图片叠加（建议整画布透明标题图）；`add_text {text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}` 绝对布局文字。所有路径必须为已存在文件的绝对路径。
+操作列表（1–50 项，按顺序执行）：`add_video {path}` 主轨完整视频；`add_image {path,startMs?,durationMs?}` multi 轨透明 PNG/图片叠加（建议整画布透明标题图）；`add_text {text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}` 绝对布局文字。所有路径必须为已存在文件的绝对路径。 其余六项操作见 `SKILL.md`，包括 SRT 和原生朗读。音色检索和语音合成可能联网。
 
 所有方法对象入参、结构化返回、错误抛带 `code` 的 `BlueprintKitError`，不依赖终端打印或全局状态。详细方法表、错误码与实测坑见 `SKILL.md`。

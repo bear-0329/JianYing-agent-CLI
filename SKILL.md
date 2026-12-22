@@ -58,6 +58,19 @@ import {
 | `add_video` | `path`（绝对存在文件） | — | 把完整源视频追加到主轨（原生 `draft edit --add type=video;resource=local://<abs>`） |
 | `add_image` | `path`（绝对存在文件） | `startMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认 3000） | 原生 `draft blueprint resource --import` + `draft blueprint selection` 把图片/透明 PNG 叠加到 `multi` 轨；标题建议整画布透明 PNG（如 1080×1920）。原生会归一化为居中铺满（`align-self/justify-self=center; width/height=100%`） |
 | `add_text` | `text`（非空字符串） | `startMs` 默认 0、`durationMs` 默认 3000、`size` 默认 12、`color` 默认 `#FFFFFF`、`bold` 默认 true、`x` 默认 0、`y` 默认 0.32、`scale` 默认 1、`rotation` 默认 0 | 用绝对布局模板写入文字（`layout="absolute" x y scale rotation max_width=-1 max_height=-1`，不触发 `-100707 static-layout`）；原生回读归一化为 `align-self/justify-self=center; offset_y="16%"`（`y=0.32` → 16%），按解码文本断言，不按像素 |
+| `set_canvas` | `width`、`height` | — | 设置画布宽高，单位为像素 |
+| `add_audio` | `path` | `startMs`、`materialStartMs`、`durationMs`、`volume`、`fadeInMs`、`fadeOutMs` | 独立音频，默认从源入点播放到末尾。音量 100 为原声 |
+| `add_keyframes` | `target`、`index`、`frames` | — | 用分组和从 0 开始的序号选片段。`timeMs` 相对片段起点递增 |
+| `add_transition` | `afterIndex`、`transitionId`、`durationMs` | — | 指定主轨切点左侧片段，0 表示首个切点 |
+| `add_srt` | `path` | `voiceId`、`speed`、`size`、`color`、`y` | 导入 UTF-8 SRT。只有提供音色 ID 时才发起朗读 |
+| `speak_subtitles` | `voiceId` | `speed`、`segmentIds` | 默认只朗读还没关联人声的字幕。显式指定 ID 可选择已有字幕或普通文字 |
+
+**字幕配音和时间线操作**
+
+1. 保持剪映运行，关闭要编辑的草稿。先用 `jianying_search_assets` 查询，例如 `{"projectId":"<id>","type":"tone","keyword":"小姐姐","limit":20}`。转场用 `type="transition"`。使用返回的 `resourceId` 字符串，同名素材可能有多个 ID。
+2. 在 `jianying_edit_task` 的 `operations` 中用 `add_srt` 导入字幕，或用 `speak_subtitles` 给已有字幕配音。原生朗读可能联网处理正文，音色可用性和费用取决于剪映服务。仅处理获授权的文本。每句结果含音频起点、时长和超出字幕窗口的 `overrunMs`。手动导入的录音没有关联，无法自动判重。
+3. 继续编辑时传 `openAfter:false`。用 `jianying_inspect_timeline` 获取 `main`、`image`、`text`、`subtitle`、`audio` 各组的序号和片段 ID。画面关键帧支持 `x`、`y`、`scale`、`rotation`、`alpha`，音量帧单独使用 `volume`。已有关键帧或转场不会被覆盖。
+4. 每项操作单独保存。失败后先检查时间线，再续做剩余操作。服务正在处理其他编辑时会返回 `NATIVE_EDITOR_BUSY`，请等待前一次请求结束。
 
 路径必须绝对且文件存在；未知字段/未知 type/越界数值抛 `INVALID_OPERATIONS`。媒体文件请保持原地可达（当前 POC/实现不搬迁素材到草稿目录；见「已知实测坑」）。
 
@@ -182,20 +195,22 @@ jianying-blueprint-kit status --ref local://my-draft
 ## MCP Server（`jianying-mcp`，stdio JSON-RPC 2.0）
 
 - 入口：`src/mcp.mjs`（package `bin.jianying-mcp`、`exports["./mcp"]`），零第三方依赖；`stdin` 一行一条 JSON-RPC 2.0，`stdout` 只输出合法 JSON-RPC 消息，调试日志仅在 `JIANYING_MCP_DEBUG=1` 时写 `stderr`。
-- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；只暴露 5 个真实草稿工具（**不暴露** BlueprintKit / shadow 工具）：
+- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；只暴露 7 个真实草稿工具（**不暴露** BlueprintKit / shadow 工具）：
   1. `jianying_create_draft`（必填 `name`；可选 `draftId`、`timeoutMs`）——新建空草稿，不打开、不调用内置 Agent
   2. `jianying_get_preview_state`（可选 `projectId`；返回 `preview.durationUs`）
   3. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true）——**外部 Agent 直接编辑**：目标草稿必须未打开；结构化操作由原生 `videoeditor-service` 运行时落盘，随后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
   4. `jianying_export`（必填 `projectId`、`directory` 绝对路径；可选 `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs`）——先校验非空时间线，再导出并轮询
   5. `jianying_run_create_edit_and_export`（必填 `name`、`operations`、`directory`；可选 `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs`）——新建草稿 → 原生运行时直接编辑落盘 → 打开 → 校验 `preview.durationUs>0` → 导出 MP4 并轮询完成；返回 `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`
-- `operations` schema：`array`（1–50 项），每项为 `oneOf`：`{type:"add_video",path}` / `{type:"add_image",path,startMs?,durationMs?}` / `{type:"add_text",text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}`；所有 `additionalProperties:false`。
+  6. `jianying_search_assets` 使用 `projectId`、`type`、`keyword` 和可选的 `limit` 搜索音色与转场
+  7. `jianying_inspect_timeline` 按 `projectId` 回读关闭草稿的时间线
+- `operations` 接受 1–50 项，支持上表九种操作，均拒绝未知字段。
 - 成功返回 `content[0].text` 为 `{"ok":true,...}` JSON；参数校验失败或 `BlueprintKitError` 返回 `{"isError":true,"content":[{"type":"text","text":"{\"ok\":false,\"code\":\"...\",\"message\":\"...\"}"}]}`，MCP 进程不崩溃；参数校验错误码 `INVALID_ARGUMENTS`，运行时业务错误保留原码（如 `DRAFT_IS_OPEN_IN_EDITOR`、`EMPTY_TIMELINE`、`DRAFT_COMMAND_FAILED`）。
 - 接入 Cursor / Claude Desktop：`npm install -g .` 后把 `which jianying-mcp` 绝对路径填入 `mcpServers.<name>.command`，`args: []`；或 `command:"/abs/node", args:["/abs/repo/src/mcp.mjs"]`；建议显式 `env.JIANYING_NATIVE_BRIDGE_DISCOVERY`。示例见 `README.md`。
 
 ## 实测验收与测试
 
 ```bash
-npm test   # node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs → 63 项全通过
+npm test   # 78 项测试，无需启动剪映
 ```
 
 - 单元测试用 fake Unix socket gateway、fake runtime、fake bridge 与 fake fetch，无需剪映运行。
@@ -207,7 +222,7 @@ npm test   # node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs
 
 1. **内部私有协议**：`videoeditor-service` 的 socket 路径、握手字段、`edit` 操作名随剪映版本可能变化（实测 12.0.0 build 13700）。包内隔离在 `src/draft-runtime.mjs`；升级需回归，不匹配时抛 `DRAFT_RUNTIME_*` 错误而非静默降级。
 2. **草稿打开状态**：外部编辑期间目标草稿必须在剪映中**未打开**（编辑的是 canonical `draft_info.json`，打开时 App 持有 `.locked` 并可能覆盖）；工作流编辑落盘后再 `openDraft({confirmSwitch:true})` 打开，因此会切走当前打开草稿。已打开目标会抛 `DRAFT_IS_OPEN_IN_EDITOR`（附 `projectId`/`openProjectId`）。
-3. **媒体资源**：`add_video`/`add_image` 引用绝对路径素材，当前实现不搬迁/归档进草稿目录，跳过宿主 `hge` 的 media prepare；本机路径有效时剪映打开/导出正常。请保持素材文件原地可达；移动/删除源文件会导致草稿离线媒体。
+3. **媒体资源**：`add_video`/`add_image`/`add_audio` 引用绝对路径素材，当前实现不搬迁/归档进草稿目录，跳过宿主 `hge` 的 media prepare；本机路径有效时剪映打开/导出正常。请保持素材文件原地可达；移动/删除源文件会导致草稿离线媒体。
 4. **文本布局**：语义布局（`justify-self/align-self/padding-bottom`）在 headless 触发 `-100707 static-layout`；绝对布局模板已实测绕过，但原生回读归一化为 `align-self/justify-self=center; offset_y=16%`（`y=0.32`），不要按像素断言。透明 PNG 标题/花字贴图是最稳的排版路线（整画布透明 PNG）。
 5. **空时间线**：`start_export` 空时间线原生返回 409 `window_not_ready`/弹「无法导出，时间线为空」；内核在调用前用 `preview.durationUs<=0` 拦截为 `EMPTY_TIMELINE`。
 6. **`BlueprintKit` shadow 限制**：通过 `lyra-cli` 写入只落在 `<hub草稿>/.agent/w/<ref>/draft_info.json`，剪映 UI 看不到，无法直接导出；真实落盘必须走 `DraftRuntimeClient`/`runDirect*`（或兼容保留的旧内置 Studio Agent 路径）。

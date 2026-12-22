@@ -3,8 +3,8 @@
 // This is NOT the built-in Studio Agent path (`/editor/task`). It drives the
 // local `videoeditor-service` bundled with JianYing directly over its Unix
 // socket (newline-delimited JSON, protocolVersion 1), using the embedded Lyra
-// blueprint commands and native draft persistence. No LLM, login or agent
-// credits are involved.
+// blueprint commands and native draft persistence. No Studio Agent is called. Online resources and speech
+// remain subject to JianYing account, service and licensing conditions.
 //
 // Verified against JianYing Pro 12.0.0 (build 13700). The service protocol is
 // an internal implementation detail of the app and may change between versions.
@@ -356,8 +356,10 @@ function assertExistingAbsoluteFile(value, field = 'path') {
 function escapeXmlAttr(value) {
   return String(value).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
-function escapeTemplateLiteral(value) {
-  return String(value).replace(/\\/g, '\\\\').replace(/`/g, '\\`');
+// The embedded selector parses a template literal first, then an XML fragment.
+// Encode metacharacters as XML character references so caption data stays literal.
+export function escapeTemplateLiteral(value) {
+  return String(value).replace(/[$\x60\\\n\r]/g, c => '&#' + c.charCodeAt(0) + ';');
 }
 function decodeXmlEntities(text) {
   return text.replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
@@ -408,6 +410,7 @@ export class DraftRuntimeClient {
     this.startupTimeoutMs = startupTimeoutMs;
     this.logPath = logPath;
     this.onDebug = onDebug;
+    this.beforeWrite = null;
     this._injectedGateway = gateway || null;
     this._gateway = gateway || null;
     this._service = null;
@@ -636,6 +639,7 @@ export class DraftRuntimeClient {
   async _writeSnapshot(snapshot, revision) {
     const session = this._requireSession();
     if (!snapshot || typeof snapshot !== 'object') throw fail('DRAFT_SNAPSHOT_INVALID', 'Native edit returned no draftSnapshot');
+    if (this.beforeWrite) await this.beforeWrite();
     const content = JSON.stringify(snapshot);
     const result = await this._requestOk('draft', 'writeFile', { rootPath: session.draftDir, path: session.draftInfoPath, content }, { timeoutMs: 30000 });
     if (typeof result?.accepted !== 'boolean' || result.accepted === false) {
@@ -654,7 +658,7 @@ export class DraftRuntimeClient {
     return count;
   }
 
-  async _applyStagedEdit() {
+  async _applyStagedEdit(checkBeforeCommit) {
     const session = this._requireSession();
     const result = await this._runEditJob('applyBlueprintTarget', {
       workspaceRef: session.workspaceDir,
@@ -669,6 +673,7 @@ export class DraftRuntimeClient {
         errCode: result?.envelope?.err_code, errMsg: result?.envelope?.err_msg, result,
       });
     }
+    if (checkBeforeCommit) checkBeforeCommit();
     const revision = Number.isInteger(result.revision) ? result.revision : session.revision + 1;
     const committed = await this._writeSnapshot(result.draftSnapshot, revision);
     session.revision = revision;
@@ -705,7 +710,8 @@ export class DraftRuntimeClient {
     if (!matches.length) throw fail('DRAFT_RESOURCE_IMPORT_FAILED', `resource import did not bind an asset for ${absPath}`, { resourceMap: map });
     const entry = matches[matches.length - 1];
     let durationMs = null;
-    if (Number.isFinite(entry.duration_ms) && entry.duration_ms > 0) durationMs = Math.floor(entry.duration_ms);
+    if (Number.isFinite(entry.metadata?.duration_us) && entry.metadata.duration_us > 0) durationMs = Math.floor(entry.metadata.duration_us / 1000);
+    else if (Number.isFinite(entry.duration_ms) && entry.duration_ms > 0) durationMs = Math.floor(entry.duration_ms);
     else if (Number.isFinite(entry.duration_us) && entry.duration_us > 0) durationMs = Math.floor(entry.duration_us / 1000);
     else if (Number.isFinite(entry.duration) && entry.duration > 0) durationMs = Math.floor(entry.duration > 100000 ? entry.duration / 1000 : entry.duration);
     return { assetRef: entry.asset_id, durationMs, entry };

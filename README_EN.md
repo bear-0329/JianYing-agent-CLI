@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg?style=flat-square&logo=apple&logoColor=white" alt="Platform: macOS">
   <img src="https://img.shields.io/badge/JianYing%20Pro-12.0.0%20tested-blue.svg?style=flat-square" alt="JianYing Pro 12.0.0 tested">
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg?style=flat-square" alt="Zero dependencies">
-  <img src="https://img.shields.io/badge/tests-63%20passing-success.svg?style=flat-square" alt="63 tests passing">
+  <img src="https://img.shields.io/badge/tests-78%20passing-success.svg?style=flat-square" alt="78 tests passing">
   <img src="https://img.shields.io/badge/version-0.4.0-orange.svg?style=flat-square" alt="Version 0.4.0">
   <img src="https://img.shields.io/badge/MCP-stdio%20server-purple.svg?style=flat-square" alt="MCP stdio server">
 </p>
@@ -32,11 +32,11 @@ Starting with v0.4.0, the default editing path is no longer "send a natural-lang
 ## Features
 
 - **Direct external-agent editing (v0.4.0 core)**: `DraftRuntimeClient` launches JianYing's own `videoeditor-service` (`Contents/Frameworks/bun` + `videoeditor_addon.node`, Unix-socket JSONL) and performs `player/create` → `player/load` → `edit/syncBlueprint` → `edit/runLyraCommand` (`draft edit` / `draft blueprint resource` / `draft blueprint selection`) → `edit/applyBlueprintTarget` → `draft/writeFile` (native encrypted persistence) → readback verification. No built-in LLM, no credits.
-- **Three structured edit operations**: `add_video` (full source video appended to main track), `add_image` (multi-track image/transparent-PNG overlay via resource import + selection/apply), `add_text` (absolute-layout text avoiding `-100707 static-layout`). Ordered list of 1–50 operations.
+- **Nine structured operations** cover video, images, text, canvas dimensions, audio, keyframes, transitions, SRT import and native narration.
 - **One-call output**: `runDirectCreateEditAndExport` / CLI `run-create-export` / MCP `jianying_run_create_edit_and_export` chains "create draft → direct runtime edit & commit → open in JianYing → verify `preview.durationUs > 0` → export MP4 and poll completion".
 - **Edit existing drafts**: `runDirectEditTask` / `runDirectEditAndExport` / CLI `edit-task` / `run-export` / MCP `jianying_edit_task`. The target draft must be **closed** in the editor (the workflow edits canonical `draft_info.json` while closed, then opens it; an open target fails with `DRAFT_IS_OPEN_IN_EDITOR`).
 - **Real export foundation**: `NativeBridgeClient` still handles draft creation, open/switch, `/editor/state` + `preview.durationUs`, `start_export` and `export_status` polling; empty timelines are blocked with `EMPTY_TIMELINE` before calling the native exporter.
-- **Zero-dependency MCP stdio server**: `jianying-mcp` exposes 5 real-draft tools. `jianying_edit_task` and `jianying_run_create_edit_and_export` now take structured `operations` for direct external editing; they no longer accept `prompt`/built-in Studio channel.
+- **Zero-dependency MCP stdio server**: `jianying-mcp` exposes 7 real-draft tools. `jianying_edit_task` and `jianying_run_create_edit_and_export` now take structured `operations` for direct external editing; they no longer accept `prompt`/built-in Studio channel.
 - **Compatibility layers**: `NativeBridgeClient` keeps legacy built-in Studio methods (`submitEditTask` / `waitForEditTask` / `runEditAndExport` / `runCreateEditAndExport`) for old callers, but MCP/CLI never call them. `BlueprintKit` remains as the auxiliary lyra shadow guardrail/template layer.
 
 ## Architecture
@@ -79,7 +79,7 @@ flowchart LR
 | `src/native-bridge.mjs`<br>`NativeBridgeClient` | Draft creation, open/switch, editor state/preview, `startExport`; legacy built-in Studio methods kept for compatibility | MCP/CLI never call its built-in Agent methods |
 | `src/blueprint-kit.mjs`<br>`BlueprintKit` | Auxiliary shadow guardrails, `err_code`+readback assertions, selection/plan/template builders | Shadow workspace only; cannot be the final draft write for export |
 | `src/cli.mjs` | Thin JSON CLI: direct editing commands + auxiliary blueprint commands + `export` | No longer accepts `--prompt` to drive the built-in Agent |
-| `src/mcp.mjs` | Zero-dependency MCP stdio server; 5 real-draft tools; structured `operations` for edit tools | No shadow/blueprint tools; no built-in Agent calls |
+| `src/mcp.mjs` | Zero-dependency MCP stdio server; 7 real-draft tools; structured `operations` for edit tools | No shadow/blueprint tools; no built-in Agent calls |
 
 ## How direct external editing works (verified protocol)
 
@@ -155,6 +155,19 @@ const task = await runDirectEditTask({ projectId, operations: [{ type: 'add_text
 | `add_video` | `path` existing absolute file | — | Append full source video to the main track |
 | `add_image` | `path` existing absolute file | `startMs` (0), `durationMs` (3000) | Overlay on `multi` track; use a full-canvas transparent PNG (e.g. 1080×1920) for titles; native readback normalizes it to centered full-frame |
 | `add_text` | `text` non-empty string | `startMs` (0), `durationMs` (3000), `size` (12), `color` ("#FFFFFF"), `bold` (true), `x` (0), `y` (0.32), `scale` (1), `rotation` (0) | Absolute-layout text avoiding `-100707 static-layout`; native readback normalizes `y=0.32` to `offset_y="16%"`; assert decoded text, not pixels |
+| `set_canvas` | `width`, `height` | — | Set canvas dimensions in pixels |
+| `add_audio` | `path` | `startMs`, `materialStartMs`, `durationMs`, `volume`, `fadeInMs`, `fadeOutMs` | Add independent audio. The default range runs from the source offset to the end. Volume 100 preserves the source level. |
+| `add_keyframes` | `target`, `index`, `frames` | — | Select a clip by group and zero-based index. Order frames by increasing clip-relative `timeMs`. |
+| `add_transition` | `afterIndex`, `transitionId`, `durationMs` | — | Index of the main clip to the left of the cut. Use 0 for the first cut. |
+| `add_srt` | `path` | `voiceId`, `speed`, `size`, `color`, `y` | Import UTF-8 SRT. Only an explicit voice ID requests narration. |
+| `speak_subtitles` | `voiceId` | `speed`, `segmentIds` | By default, narrate unvoiced subtitles. Explicit IDs can also select ordinary text. |
+
+**Native narration and timeline edits**
+
+1. Keep JianYing running and close the target draft. Call `jianying_search_assets` with e.g. `{"projectId":"<id>","type":"tone","keyword":"小姐姐","limit":20}`. Use `type="transition"` for transitions. Pass the returned `resourceId` as a string. Several assets may have the same title.
+2. Use `add_srt` for new captions or `speak_subtitles` for existing ones in `jianying_edit_task.operations`. Native speech may send text to JianYing. Only use authorized text. Voice availability and charges depend on the service. Each spoken cue reports its actual audio start, duration and `overrunMs`. Unlinked recordings cannot be detected automatically.
+3. Set `openAfter:false` for further edits. Inspect the closed draft with `jianying_inspect_timeline` to get indices and segment IDs in `main`, `image`, `text`, `subtitle` and `audio`. Visual keyframes accept `x`, `y`, `scale`, `rotation` and `alpha`. Use `volume` separately. Existing transitions and keyframes are protected.
+4. Operations commit individually. Inspect the timeline before retrying after a partial failure. If the server returns `NATIVE_EDITOR_BUSY`, wait for the previous call to finish.
 
 Limits: non-empty array, max 50 items; absolute existing file paths; unknown types/fields or invalid numbers fail with `INVALID_OPERATIONS` (MCP maps to `INVALID_ARGUMENTS`). **Keep source media files in place** (current implementation does not relocate assets into the draft folder; see Limitations).
 
@@ -288,7 +301,7 @@ Guardrails: `sync --include-tracks` first, zero-track main seed, `MAIN_TRACK_MIS
 
 `jianying-mcp` (`src/mcp.mjs`, package `bin.jianying-mcp`) is a zero-third-party-dependency JSON-RPC 2.0 stdio server (newline-delimited messages); stdout carries only valid JSON-RPC, debug logs go to stderr when `JIANYING_MCP_DEBUG=1`. Supports `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`.
 
-### Tools (5 real-draft tools)
+### Tools (7 real-draft tools)
 
 | Tool | Purpose | Required | Optional |
 |---|---|---|---|
@@ -297,11 +310,19 @@ Guardrails: `sync --include-tracks` first, zero-track main seed, `MAIN_TRACK_MIS
 | `jianying_edit_task` | **Direct external-agent edit** of an existing draft: structured `operations` committed by the native `videoeditor-service` runtime; target must be closed; optionally opens it and returns preview | `projectId`, `operations` | `openAfter` (default true) |
 | `jianying_export` | Verify non-empty timeline, then export the currently open draft and poll completion | `projectId`, `directory` | `title`, `resolution`, `format`, `frameRate`, `outputs`, `timeoutMs`, `pollMs` |
 | `jianying_run_create_edit_and_export` | Create → native runtime direct edit/commit → open → verify `durationUs>0` → export and poll | `name`, `operations`, `directory` | `draftId`, `title`, `resolution`, `format`, `frameRate`, `outputs` |
+| `jianying_search_assets` | Find voices or transitions in a closed draft session | `projectId`, `type`, `keyword` | `limit` (20) |
+| `jianying_inspect_timeline` | Inspect clips, cues and speech links in a closed draft | `projectId` | — |
 
-`operations` JSON Schema: `type:"array", minItems:1, maxItems:50`, `items.oneOf` with three object shapes (all `additionalProperties:false`):
+`operations` JSON Schema: `type:"array", minItems:1, maxItems:50`, `items.oneOf` with nine object shapes (all `additionalProperties:false`):
 - `{"type":"add_video","path":"/abs/main.mp4"}`
 - `{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000}` (`startMs`/`durationMs` optional)
 - `{"type":"add_text","text":"Title","startMs":0,"durationMs":3000,"size":12,"color":"#FFFFFF","bold":true,"x":0,"y":0.32,"scale":1,"rotation":0}` (all except `text` optional)
+- `{"type":"set_canvas","width":1280,"height":720}`
+- `{"type":"add_audio","path":"/abs/music.wav","volume":55,"fadeInMs":250,"fadeOutMs":1000}`
+- `{"type":"add_keyframes","target":"main","index":0,"frames":[{"timeMs":0,"scale":1},{"timeMs":1000,"scale":1.2}]}`
+- `{"type":"add_transition","afterIndex":0,"transitionId":"6724845717472416269","durationMs":600}`
+- `{"type":"add_srt","path":"/abs/captions.srt","voiceId":"6855151419503153672"}`
+- `{"type":"speak_subtitles","voiceId":"6855151419503153672","speed":1.05}`
 
 Results: success `content[0].text` is `{"ok":true,...}` JSON; failure `isError:true` with `{"ok":false,"code":"...","message":"..."}`. Argument validation errors are `INVALID_ARGUMENTS`; runtime/business errors keep their codes (`DRAFT_IS_OPEN_IN_EDITOR`, `EMPTY_TIMELINE`, `DRAFT_COMMAND_FAILED`, `DRAFT_RUNTIME_UNAVAILABLE`, `INVALID_EXPORT_OPTIONS`, ...).
 
@@ -340,7 +361,7 @@ Runtime prerequisites: macOS + JianYing installed; for editing/export (everythin
 
 1. **Private internal protocol (version-sensitive)**: socket naming, handshake fields and `edit` operation names are verified against JianYing 12.0.0 build 13700 and may change in app updates. The protocol is isolated in `src/draft-runtime.mjs`; mismatches raise `DRAFT_RUNTIME_*` errors and never silently fall back to the built-in Agent.
 2. **Target draft must be closed while editing**: the standalone service writes canonical `draft_info.json` (an open app holds `.locked` and may overwrite). The workflow requires the target to be closed (`DRAFT_IS_OPEN_IN_EDITOR` otherwise), commits first and then opens it with `openDraft({confirmSwitch:true})`, which switches away from whatever draft is currently open. Use the create-new-draft workflow or confirm before switching an existing user draft.
-3. **Media paths**: `add_video`/`add_image` reference absolute source paths directly, do not copy them into the draft folder, and skip the host's `hge` media preparation. Export works while source paths remain valid; moving/deleting sources leaves offline media. Future versions may add asset archiving/import.
+3. **Media paths**: `add_video`/`add_image`/`add_audio` reference absolute source paths directly, do not copy them into the draft folder, and skip the host's `hge` media preparation. Export works while source paths remain valid; moving/deleting sources leaves offline media. Future versions may add asset archiving/import.
 4. **Text normalization**: the absolute-layout template avoids `-100707`, but native readback normalizes to `align-self/justify-self="center"` and `offset_y="16%"` (`y=0.32`). Assert decoded text, not pixels. Full-canvas transparent PNG overlays are the most reliable title/typography route.
 5. **Empty timeline**: `preview.durationUs<=0` is blocked before `start_export` with `EMPTY_TIMELINE` (native empty timeline returns 409 `window_not_ready` / a dialog).
 6. **BlueprintKit shadow storage**: `lyra-cli` writes only `<hub draft>/.agent/w/<ref>/draft_info.json`, invisible to the JianYing UI and unusable for export. Real persistence goes through `DraftRuntimeClient`/`runDirect*`.
@@ -351,7 +372,7 @@ Runtime prerequisites: macOS + JianYing installed; for editing/export (everythin
 
 ```bash
 npm test   # node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs
-# 63 tests pass (JianYing does not need to be running)
+# 78 tests pass (JianYing does not need to be running)
 ```
 
 - `test/blueprint-kit.test.mjs` (26): `FakeExecutor` simulates `lyra-cli` envelopes and fake fetch simulates native-bridge HTTP, covering `BlueprintKit`, base/legacy `NativeBridgeClient` methods, `startExport`, empty-timeline interception, etc.
@@ -369,7 +390,7 @@ src/native-bridge.mjs          Native bridge: create/open/switch, preview, listP
 src/blueprint-kit.mjs          Blueprint state machine, XML/Selection builders and guardrails (shadow auxiliary layer)
 src/index.mjs                  Unified package entry point
 src/cli.mjs                    Thin CLI wrapper (direct edit commands; no --prompt)
-src/mcp.mjs                    Standard MCP stdio server (jianying-mcp; 5 real-draft tools; zero dependencies)
+src/mcp.mjs                    Standard MCP stdio server (jianying-mcp; 7 real-draft tools; zero dependencies)
 src/errors.mjs                 BlueprintKitError definition
 test/blueprint-kit.test.mjs    26 kernel unit tests (NativeBridgeClient / BlueprintKit)
 test/draft-runtime.test.mjs    8 direct runtime/gateway/client tests

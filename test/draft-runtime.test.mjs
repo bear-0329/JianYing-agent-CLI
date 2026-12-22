@@ -256,7 +256,7 @@ class FakeRuntimeGateway {
         const raw = /<sub[^>]*\btext="([^"]*)"/.exec(expr)?.[1];
         const id = /<text[^>]*\bid="([^"]+)"/.exec(expr)?.[1] || `txt${this.draft.texts.length + 1}`;
         if (raw === undefined) return { ok: false, envelope: { err_code: -1, err_msg: 'missing text' } };
-        this.draft.texts.push({ id, text: raw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&') });
+        this.draft.texts.push({ id, text: raw.replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(+d)).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&') });
         matched = true;
       }
       if (!matched) return { ok: false, envelope: { err_code: -1, err_msg: 'no pending selection' } };

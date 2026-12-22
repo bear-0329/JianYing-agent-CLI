@@ -12,6 +12,8 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { BlueprintKitError } from './errors.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
+import { isTimelineOperation, validateTimelineOperation, timelineSchemas, checkSchema, searchSchema, inspectSchema } from './timeline-schema.mjs';
+import { applyTimelineOperation, timeline, searchAssets } from './timeline-operations.mjs';
 import { DraftRuntimeClient } from './draft-runtime.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
@@ -107,8 +109,9 @@ export function validateOperations(operations) {
   return operations.map((raw, index) => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw fail('INVALID_OPERATIONS', `operations[${index}] must be an object`);
     const type = raw.type;
-    if (!Object.prototype.hasOwnProperty.call(OPERATION_KEYS, type)) {
-      throw fail('INVALID_OPERATIONS', `operations[${index}].type must be one of: ${Object.keys(OPERATION_KEYS).join(', ')}`);
+    if (isTimelineOperation(type)) return validateTimelineOperation(raw, index);
+    if (typeof type !== 'string' || !Object.hasOwn(OPERATION_KEYS, type)) {
+      throw fail('INVALID_OPERATIONS', `operations[${index}].type must be one of: ${Object.keys(OPERATION_KEYS).concat(timelineSchemas.map(s => s.properties.type.const)).join(', ')}`);
     }
     checkOperationKeys(raw, index, type);
     if (type === 'add_video') {
@@ -186,7 +189,7 @@ export async function editDraftDirect({
   const ops = validateOperations(operations);
   const bridgeClient = bridge || new NativeBridgeClient();
   const state = await bridgeClient.getEditorState();
-  if (state?.ready && state.projectId === projectId) {
+  if (state?.projectId === projectId) {
     throw fail('DRAFT_IS_OPEN_IN_EDITOR',
       `Draft ${projectId} is currently open in the JianYing editor (${state.projectName || 'unknown'}). Switch the editor to another draft/close it before direct editing; the workflow edits the canonical draft file while closed and then opens it again.`,
       { projectId, openProjectId: state.projectId });
@@ -203,12 +206,19 @@ export async function editDraftDirect({
   try {
     if (runtime.start) await runtime.start();
     const session = await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+    if (runtime instanceof DraftRuntimeClient) {
+      runtime.beforeWrite = async () => {
+        const live = await bridgeClient.getEditorState();
+        if (live?.projectId === projectId) throw fail('DRAFT_IS_OPEN_IN_EDITOR', 'Draft opened during edit, refusing to commit');
+      };
+    }
     const results = [];
     const counts = { add_video: 0, add_image: 0, add_text: 0 };
     for (let i = 0; i < ops.length; i++) {
       const op = ops[i];
       let result;
-      if (op.type === 'add_video') result = await runtime.addVideo({
+      if (isTimelineOperation(op.type)) result = await applyTimelineOperation(runtime, op);
+      else if (op.type === 'add_video') result = await runtime.addVideo({
         path: op.path,
         ...(op.materialStartMs !== undefined ? { materialStartMs: op.materialStartMs } : {}),
         ...(op.durationMs !== undefined ? { durationMs: op.durationMs } : {}),
@@ -218,7 +228,7 @@ export async function editDraftDirect({
         const { type: _type, ...textOptions } = op;
         result = await runtime.addText(textOptions);
       }
-      counts[op.type]++;
+      counts[op.type] = (counts[op.type] ?? 0) + 1;
       results.push({ index: i, type: op.type, ...result });
       if (typeof onProgress === 'function') {
         try { onProgress({ index: i, total: ops.length, type: op.type, result }); } catch { /* observer errors must not break editing */ }
@@ -299,4 +309,19 @@ export async function runDirectCreateEditAndExport({
     created, projectId: created.projectId, draftDir: dir, edit, opened, preview, export: exported,
     elapsedMs: Date.now() - started,
   };
+}
+
+// Open only a closed project. Read-only search deliberately omits --workspace
+// so a query never replaces asset bindings in the actual edit workspace.
+export async function queryDraft(args, bridge = new NativeBridgeClient(), context = {}) {
+  checkSchema(args?.type !== undefined ? searchSchema : inspectSchema, args, 'arguments');
+  const { projectId } = args;
+  const state = await bridge.getEditorState();
+  if (state?.projectId === projectId) throw fail('DRAFT_IS_OPEN_IN_EDITOR', 'Close the target draft first');
+  const draftDir = await resolveDraftDirectory({ projectId, bridge, draftsRoot: context.workflowOptions?.draftsRoot });
+  const runtime = context.runtimeFactory ? context.runtimeFactory(context.runtimeOptions) : new DraftRuntimeClient(context.runtimeOptions);
+  try {
+    const session = await runtime.openDraft({ draftDir });
+    return args.type ? await searchAssets(runtime, args) : { projectId, timeline: timeline(session.xml) };
+  } finally { await runtime.close(); }
 }

@@ -9,7 +9,7 @@
     "jianying-mcp": "src/mcp.mjs"
   },
   "scripts": {
-    "test": "node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs"
+    "test": "node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs test/timeline-operations.test.mjs"
   },
   "engines": {
     "node": ">=18.17.0"

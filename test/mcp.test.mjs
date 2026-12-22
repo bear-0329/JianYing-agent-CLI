@@ -144,7 +144,7 @@ test('ping returns an empty result', async () => {
   assert.deepEqual(res, { jsonrpc: '2.0', id: 'p-1', result: {} });
 });
 
-test('tools/list exposes exactly the five stable real-draft NativeBridge tools with complete schemas', async () => {
+test('tools/list exposes exactly the seven native tools with complete schemas', async () => {
   const handle = createMcpHandler({ client: new FakeClient() });
   const res = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const names = res.result.tools.map((t) => t.name);
@@ -154,8 +154,10 @@ test('tools/list exposes exactly the five stable real-draft NativeBridge tools w
     'jianying_edit_task',
     'jianying_export',
     'jianying_run_create_edit_and_export',
+    'jianying_search_assets',
+    'jianying_inspect_timeline',
   ]);
-  assert.equal(MCP_TOOLS.length, 5);
+  assert.equal(MCP_TOOLS.length, 7);
   assert.equal(names.some((n) => /blueprint|add_text|lyra/i.test(n)), false, 'shadow-only blueprint tools must not be exposed');
   const byName = Object.fromEntries(res.result.tools.map((t) => [t.name, t]));
   for (const tool of res.result.tools) {
@@ -172,8 +174,8 @@ test('tools/list exposes exactly the five stable real-draft NativeBridge tools w
   assert.equal(byName.jianying_edit_task.inputSchema.properties.prompt, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.channel, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.type, 'array');
-  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 3);
-  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), ['add_video', 'add_image', 'add_text']);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 9);
+  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), ['add_video', 'add_image', 'add_text', 'set_canvas', 'add_audio', 'add_keyframes', 'add_transition', 'add_srt', 'speak_subtitles']);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.every((o) => o.additionalProperties === false), true);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.openAfter.type, 'boolean');
   assert.deepEqual(byName.jianying_export.inputSchema.required, ['projectId', 'directory']);
@@ -325,7 +327,7 @@ test('argument validation failures return isError:true INVALID_ARGUMENTS without
     ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_text', text: '' }] }, /text/],
     ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_video', path: 'relative.mp4' }] }, /absolute path/],
     ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_video', path: '/abs/definitely-missing-video.mp4' }] }, /does not exist/],
-    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_audio', path: fx.video }] }, /type/],
+    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'invalid_op', path: fx.video }] }, /type/],
     ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_text', text: 'x' }], openAfter: 'yes' }, /openAfter/],
     ['jianying_export', { projectId: 'p1', directory: 'relative/out' }, /absolute path/],
     ['jianying_export', { projectId: 'p1', directory: '/abs/out', resolution: '999P' }, /resolution/],
@@ -485,6 +487,7 @@ test('stdio child process: stdout contains only valid JSON-RPC 2.0 messages and 
   assert.equal(byId['1'].result.serverInfo.version, '0.4.0');
   assert.deepEqual(byId['2'].result.tools.map((t) => t.name), [
     'jianying_create_draft', 'jianying_get_preview_state', 'jianying_edit_task', 'jianying_export', 'jianying_run_create_edit_and_export',
+    'jianying_search_assets', 'jianying_inspect_timeline',
   ]);
   assert.deepEqual(byId['3'].result, {});
   assert.equal(byId['null'].error.code, -32700);

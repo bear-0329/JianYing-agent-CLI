@@ -21,6 +21,7 @@ export {
   buildAbsoluteTextXml,
 } from './draft-runtime.mjs';
 export {
+  queryDraft,
   editDraftDirect,
   runDirectEditTask,
   runDirectEditAndExport,
@@ -33,3 +34,5 @@ export {
   MAX_OPERATIONS,
 } from './external-workflow.mjs';
 export { BlueprintKitError } from './errors.mjs';
+export { parseSrt } from './timeline-schema.mjs';
+export { timeline } from './timeline-operations.mjs';
