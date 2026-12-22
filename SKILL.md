@@ -31,13 +31,16 @@ description: 驱动 macOS 剪映专业版（JianYing Pro 12，实测构建 13700
 ## 安装
 
 ```bash
-# 从分发包全局安装 CLI 与 MCP Server（提供 jianying-blueprint-kit 与 jianying-mcp 命令）
-npm install -g ./jianying-blueprint-kit-0.4.0.tgz
+# 从本仓库源码全局安装 CLI 与 MCP Server（提供 jianying-blueprint-kit 与 jianying-mcp 命令）
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .
 jianying-blueprint-kit --help
 which jianying-mcp
 
 # 或在 AI 的项目里作为依赖
-npm install ./jianying-blueprint-kit-0.4.0.tgz
+npm install /path/to/JianYing-agent-CLI
+# 如需 tgz 分发包，可在仓库根目录执行 npm pack 生成
 ```
 
 ```js
@@ -55,7 +58,7 @@ import {
 
 | type | 必填 | 可选 | 说明 |
 |---|---|---|---|
-| `add_video` | `path`（绝对存在文件） | — | 把完整源视频追加到主轨（原生 `draft edit --add type=video;resource=local://<abs>`） |
+| `add_video` | `path`（绝对存在文件） | `materialStartMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认素材时长） | 把源视频追加到主轨：空草稿的第一段用原生 `draft edit --add type=video;resource=local://<abs>` 建主轨（完整源视频）；草稿已有片段时，后续 `add_video` 改为 `draft blueprint resource --import` + `draft blueprint selection` 把 `<video>` 片段按顺序 `appendXml` 到 `<main>` 末尾，可选参数对这类后续片段生效 |
 | `add_image` | `path`（绝对存在文件） | `startMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认 3000） | 原生 `draft blueprint resource --import` + `draft blueprint selection` 把图片/透明 PNG 叠加到 `multi` 轨；标题建议整画布透明 PNG（如 1080×1920）。原生会归一化为居中铺满（`align-self/justify-self=center; width/height=100%`） |
 | `add_text` | `text`（非空字符串） | `startMs` 默认 0、`durationMs` 默认 3000、`size` 默认 12、`color` 默认 `#FFFFFF`、`bold` 默认 true、`x` 默认 0、`y` 默认 0.32、`scale` 默认 1、`rotation` 默认 0 | 用绝对布局模板写入文字（`layout="absolute" x y scale rotation max_width=-1 max_height=-1`，不触发 `-100707 static-layout`）；原生回读归一化为 `align-self/justify-self=center; offset_y="16%"`（`y=0.32` → 16%），按解码文本断言，不按像素 |
 
@@ -100,7 +103,7 @@ import { DraftRuntimeClient } from 'jianying-blueprint-kit';
 const runtime = new DraftRuntimeClient({ appPath?, endpoint?, workspaceRoot?, logPath?, pollMs?, jobTimeoutMs? });
 try {
   const opened = await runtime.openDraft({ draftDir: '/abs/.../com.lveditor.draft/<draft>' }); // player/create + player/load + syncBlueprint
-  await runtime.addVideo({ path: '/abs/main.mp4' });            // runLyraCommand draft edit --add + draft/writeFile（落盘后标记 needsRefresh）
+  await runtime.addVideo({ path: '/abs/main.mp4' });            // 空草稿：runLyraCommand draft edit --add + draft/writeFile（落盘后标记 needsRefresh）；已有片段：resource import + selection 追加到 <main> 末尾。可选 materialStartMs/durationMs
   await runtime.addImage({ path: '/abs/title.png', durationMs: 3000 }); // 自动 refreshSession → resource import → selection → applyBlueprintTarget → writeFile → 回读 ref 校验
   await runtime.addText({ text: '标题', size: 12, color: '#FFFFFF', y: 0.32 }); // selection → applyBlueprintTarget → writeFile → 回读解码文本校验
   const info = runtime.getSessionInfo(); // {sessionId,draftDir,draftRef,workspaceDir,revision,baseRevision,segmentCount,needsRefresh}
@@ -188,7 +191,7 @@ jianying-blueprint-kit status --ref local://my-draft
   3. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true）——**外部 Agent 直接编辑**：目标草稿必须未打开；结构化操作由原生 `videoeditor-service` 运行时落盘，随后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
   4. `jianying_export`（必填 `projectId`、`directory` 绝对路径；可选 `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs`）——先校验非空时间线，再导出并轮询
   5. `jianying_run_create_edit_and_export`（必填 `name`、`operations`、`directory`；可选 `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs`）——新建草稿 → 原生运行时直接编辑落盘 → 打开 → 校验 `preview.durationUs>0` → 导出 MP4 并轮询完成；返回 `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`
-- `operations` schema：`array`（1–50 项），每项为 `oneOf`：`{type:"add_video",path}` / `{type:"add_image",path,startMs?,durationMs?}` / `{type:"add_text",text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}`；所有 `additionalProperties:false`。
+- `operations` schema：`array`（1–50 项），每项为 `oneOf`：`{type:"add_video",path,materialStartMs?,durationMs?}` / `{type:"add_image",path,startMs?,durationMs?}` / `{type:"add_text",text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}`；所有 `additionalProperties:false`。
 - 成功返回 `content[0].text` 为 `{"ok":true,...}` JSON；参数校验失败或 `BlueprintKitError` 返回 `{"isError":true,"content":[{"type":"text","text":"{\"ok\":false,\"code\":\"...\",\"message\":\"...\"}"}]}`，MCP 进程不崩溃；参数校验错误码 `INVALID_ARGUMENTS`，运行时业务错误保留原码（如 `DRAFT_IS_OPEN_IN_EDITOR`、`EMPTY_TIMELINE`、`DRAFT_COMMAND_FAILED`）。
 - 接入 Cursor / Claude Desktop：`npm install -g .` 后把 `which jianying-mcp` 绝对路径填入 `mcpServers.<name>.command`，`args: []`；或 `command:"/abs/node", args:["/abs/repo/src/mcp.mjs"]`；建议显式 `env.JIANYING_NATIVE_BRIDGE_DISCOVERY`。示例见 `README.md`。
 

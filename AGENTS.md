@@ -40,6 +40,6 @@ jianying-blueprint-kit run-create-export --name "AI成片" \
   --directory /abs/out --title demo --resolution 480P --format MP4 --frame-rate 30 --outputs video
 ```
 
-操作列表（1–50 项，按顺序执行）：`add_video {path}` 主轨完整视频；`add_image {path,startMs?,durationMs?}` multi 轨透明 PNG/图片叠加（建议整画布透明标题图）；`add_text {text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}` 绝对布局文字。所有路径必须为已存在文件的绝对路径。
+操作列表（1–50 项，按顺序执行）：`add_video {path,materialStartMs?,durationMs?}` 主轨视频（后续片段按顺序追加到主轨末尾）；`add_image {path,startMs?,durationMs?}` multi 轨透明 PNG/图片叠加（建议整画布透明标题图）；`add_text {text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}` 绝对布局文字。所有路径必须为已存在文件的绝对路径。
 
 所有方法对象入参、结构化返回、错误抛带 `code` 的 `BlueprintKitError`，不依赖终端打印或全局状态。详细方法表、错误码与实测坑见 `SKILL.md`。

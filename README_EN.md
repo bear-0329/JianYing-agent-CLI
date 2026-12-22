@@ -21,7 +21,7 @@
 
 ---
 
-> Package, CLI and MCP names: `jianying-blueprint-kit`, `jianying-blueprint-kit`, `jianying-mcp`. Not yet published to npm; install from this repository or the release tarball.
+> Package, CLI and MCP names: `jianying-blueprint-kit`, `jianying-blueprint-kit`, `jianying-mcp`. Not yet published to npm, and no v0.4.0 release package is available yet; install from this repository's source.
 
 ## Introduction
 
@@ -32,7 +32,7 @@ Starting with v0.4.0, the default editing path is no longer "send a natural-lang
 ## Features
 
 - **Direct external-agent editing (v0.4.0 core)**: `DraftRuntimeClient` launches JianYing's own `videoeditor-service` (`Contents/Frameworks/bun` + `videoeditor_addon.node`, Unix-socket JSONL) and performs `player/create` → `player/load` → `edit/syncBlueprint` → `edit/runLyraCommand` (`draft edit` / `draft blueprint resource` / `draft blueprint selection`) → `edit/applyBlueprintTarget` → `draft/writeFile` (native encrypted persistence) → readback verification. No built-in LLM, no credits.
-- **Three structured edit operations**: `add_video` (full source video appended to main track), `add_image` (multi-track image/transparent-PNG overlay via resource import + selection/apply), `add_text` (absolute-layout text avoiding `-100707 static-layout`). Ordered list of 1–50 operations.
+- **Three structured edit operations**: `add_video` (video appended to the main track; later clips are appended sequentially to the end of the main track), `add_image` (multi-track image/transparent-PNG overlay via resource import + selection/apply), `add_text` (absolute-layout text avoiding `-100707 static-layout`). Ordered list of 1–50 operations.
 - **One-call output**: `runDirectCreateEditAndExport` / CLI `run-create-export` / MCP `jianying_run_create_edit_and_export` chains "create draft → direct runtime edit & commit → open in JianYing → verify `preview.durationUs > 0` → export MP4 and poll completion".
 - **Edit existing drafts**: `runDirectEditTask` / `runDirectEditAndExport` / CLI `edit-task` / `run-export` / MCP `jianying_edit_task`. The target draft must be **closed** in the editor (the workflow edits canonical `draft_info.json` while closed, then opens it; an open target fails with `DRAFT_IS_OPEN_IN_EDITOR`).
 - **Real export foundation**: `NativeBridgeClient` still handles draft creation, open/switch, `/editor/state` + `preview.durationUs`, `start_export` and `export_status` polling; empty timelines are blocked with `EMPTY_TIMELINE` before calling the native exporter.
@@ -88,7 +88,7 @@ flowchart LR
 3. `player/create {kind:"draft",serviceGeneration:1}` → `sessionId`; `player/load {draftPath, workspacePath}` loads the real App draft folder.
 4. The blueprint workspace is seeded with 5 template files (`blueprint.json` / `target_draft.xml` / `current_draft.xml` / `resource_map.json` / `id_map.json`). An `edit/syncBlueprint` job returns the draft as XML (`current_draft.xml` / `target_draft.xml`) plus `segment_count` and `revision`.
 5. All edit operations run as `edit` jobs (`job/submitOperation` → poll `job/getSummary` → `job/getOperationResult` → `job/ackOperationResult`):
-   - `add_video`: `runLyraCommand args:["draft","edit","--ref","local://<name>","--add","type=video;resource=local://<abs>"]` → returns `draftChanged:true, revision, draftSnapshot` → `draft/writeFile` commits the draft `draft_info.json` (native encrypted persistence: `{accepted:true,cipherType:256,encrypted:true}`). The client then refreshes the session (`destroy/create/load/sync`).
+   - `add_video`: `runLyraCommand args:["draft","edit","--ref","local://<name>","--add","type=video;resource=local://<abs>"]` → returns `draftChanged:true, revision, draftSnapshot` → `draft/writeFile` commits the draft `draft_info.json` (native encrypted persistence: `{accepted:true,cipherType:256,encrypted:true}`). The client then refreshes the session (`destroy/create/load/sync`). When the draft already has segments, a later `add_video` instead imports the media with `draft blueprint resource --import` and uses `draft blueprint selection` to `appendXml` a `<video>` fragment to the end of `<main>` (calling `--add` again would place the clip at t=0 on `<multi>`); optional `materialStartMs`/`durationMs` are supported.
    - `add_image`: `runLyraCommand "draft blueprint resource --workspace <ws> --import '[{\"path\":\"<abs>\"}]'"` binds an `asset_id` (e.g. `image1`) → `draft blueprint selection --workspace <ws> --ref local://<name> --selection 'draft.select("multi").appendXml(`<image .../>`);'` → `applyBlueprintTarget` → `draft/writeFile` → verify `ref="image1"` in `current_draft.xml`.
    - `add_text`: same selection/apply path with an absolute-layout `<text>` fragment (`layout="absolute" x y scale rotation max_width=-1 max_height=-1`) → `applyBlueprintTarget` → `draft/writeFile` → verify decoded text in readback XML.
 6. The workflow then calls `NativeBridgeClient.openDraft({projectId, confirmSwitch:true})` so JianYing opens the committed draft, verifies `preview.durationUs > 0`, calls `startExport` and polls until `status:"completed"`.
@@ -107,11 +107,14 @@ flowchart LR
 ### Install
 
 ```bash
-npm install -g ./dist/jianying-blueprint-kit-0.4.0.tgz   # provides jianying-blueprint-kit and jianying-mcp
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .   # provides jianying-blueprint-kit and jianying-mcp
 jianying-blueprint-kit --help
 which jianying-mcp
 # or as a project dependency
-npm install ./dist/jianying-blueprint-kit-0.4.0.tgz
+npm install /path/to/JianYing-agent-CLI
+# for a tgz package, run npm pack in the repository root to produce jianying-blueprint-kit-0.4.0.tgz, then install it
 ```
 
 ### 30-second start: new draft → direct external edit → export (no built-in agent)
@@ -152,7 +155,7 @@ const task = await runDirectEditTask({ projectId, operations: [{ type: 'add_text
 
 | type | Required | Optional (default) | Notes |
 |---|---|---|---|
-| `add_video` | `path` existing absolute file | — | Append full source video to the main track |
+| `add_video` | `path` existing absolute file | `materialStartMs` (0), `durationMs` (source duration) | Append source video to the main track; later `add_video` clips are appended sequentially to the end of the main track. The optional fields apply to later appended clips (the first clip on an empty draft seeds the main track with the full source); pass `durationMs` explicitly if it cannot be determined from the media and ffprobe is not installed |
 | `add_image` | `path` existing absolute file | `startMs` (0), `durationMs` (3000) | Overlay on `multi` track; use a full-canvas transparent PNG (e.g. 1080×1920) for titles; native readback normalizes it to centered full-frame |
 | `add_text` | `text` non-empty string | `startMs` (0), `durationMs` (3000), `size` (12), `color` ("#FFFFFF"), `bold` (true), `x` (0), `y` (0.32), `scale` (1), `rotation` (0) | Absolute-layout text avoiding `-100707 static-layout`; native readback normalizes `y=0.32` to `offset_y="16%"`; assert decoded text, not pixels |
 
@@ -249,7 +252,7 @@ Key error codes: `INVALID_OPERATIONS`, `INVALID_EXPORT_OPTIONS`, `INVALID_PROJEC
 | `start()` / `close()` | Start and wait for health `ready:true, editOperationProtocol:1`; close session/gateway/child/socket |
 | `openDraft({draftDir, workspaceDir?})` | Validate folder, initialize workspace template files, `player/create`, `player/load`, `syncBlueprint`; returns session info + XML |
 | `sync()` / `refreshSession()` / `closeSession()` | Re-sync / destroy+reopen / destroy session |
-| `runCommand(args,{expectedRevision?,timeoutMs?})` / `addVideo({path})` / `addImage({path,startMs?,durationMs?})` / `addText({text,...})` | Embedded Lyra commands and structured operations (commit + readback verification) |
+| `runCommand(args,{expectedRevision?,timeoutMs?})` / `addVideo({path,materialStartMs?,durationMs?})` / `addImage({path,startMs?,durationMs?})` / `addText({text,...})` | Embedded Lyra commands and structured operations (commit + readback verification) |
 | `readXml()` / `readTargetXml()` / `getSessionInfo()` | `current_draft.xml` / `target_draft.xml` / `{sessionId,draftDir,draftRef,workspaceDir,revision,baseRevision,segmentCount,needsRefresh}` |
 | `initBlueprintWorkspace(dir)`, `buildOverlayImageXml(...)`, `buildAbsoluteTextXml(...)` | Workspace template and XML fragment builders |
 | `VideoEditorGateway(endpoint,{jobTimeoutMs?,pollMs?,onDebug?})` | Low-level Unix-socket JSONL client: `getHealth()` / `request(domain,operation,params,opts)` / `runEditJob(operation,targetId,params,opts)` / `close()` |
@@ -299,7 +302,7 @@ Guardrails: `sync --include-tracks` first, zero-track main seed, `MAIN_TRACK_MIS
 | `jianying_run_create_edit_and_export` | Create → native runtime direct edit/commit → open → verify `durationUs>0` → export and poll | `name`, `operations`, `directory` | `draftId`, `title`, `resolution`, `format`, `frameRate`, `outputs` |
 
 `operations` JSON Schema: `type:"array", minItems:1, maxItems:50`, `items.oneOf` with three object shapes (all `additionalProperties:false`):
-- `{"type":"add_video","path":"/abs/main.mp4"}`
+- `{"type":"add_video","path":"/abs/main.mp4","materialStartMs":0,"durationMs":2000}` (`materialStartMs`/`durationMs` optional)
 - `{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000}` (`startMs`/`durationMs` optional)
 - `{"type":"add_text","text":"Title","startMs":0,"durationMs":3000,"size":12,"color":"#FFFFFF","bold":true,"x":0,"y":0.32,"scale":1,"rotation":0}` (all except `text` optional)
 

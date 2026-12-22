@@ -31,7 +31,7 @@
 
 ---
 
-> npm 包名与 CLI 命令均为 `jianying-blueprint-kit`。目前尚未发布至 npm，请从本仓库/分发包安装使用。
+> npm 包名与 CLI 命令均为 `jianying-blueprint-kit`。目前尚未发布至 npm，也尚无 v0.4.0 的 Release 分发包，请从本仓库源码安装使用。
 
 ## 简介
 
@@ -42,7 +42,7 @@ v0.4.0 起，默认编辑路径已从“把自然语言 prompt 提交给剪映�
 ## 核心特性
 
 - **外部 Agent 直接编辑（v0.4.0 核心）**：`DraftRuntimeClient` 独立启动剪映自带的 `videoeditor-service`（Bun + `videoeditor_addon.node`，Unix socket JSONL），完成 `player/create` → `player/load` → `edit/syncBlueprint` → `edit/runLyraCommand`（`draft edit` / `draft blueprint resource` / `draft blueprint selection`）→ `edit/applyBlueprintTarget` → `draft/writeFile`（原生加密落盘）→ 回读校验。无内置 LLM、无积分。
-- **三类结构化编辑操作**：`add_video`（主轨完整视频）、`add_image`（multi 轨图片/透明 PNG 贴图，resource import + selection/apply）、`add_text`（绝对布局文字，绕过 `-100707 static-layout`）。支持 1–50 项按顺序执行。
+- **三类结构化编辑操作**：`add_video`（主轨视频，后续片段按顺序追加到主轨末尾）、`add_image`（multi 轨图片/透明 PNG 贴图，resource import + selection/apply）、`add_text`（绝对布局文字，绕过 `-100707 static-layout`）。支持 1–50 项按顺序执行。
 - **一步出片**：`runDirectCreateEditAndExport` / CLI `run-create-export` / MCP `jianying_run_create_edit_and_export` 串联「新建草稿 → 原生运行时直接编辑落盘 → 在剪映中打开 → 校验 `preview.durationUs > 0` → 导出 MP4 并轮询完成」。
 - **已有草稿直接编辑**：`runDirectEditTask` / `runDirectEditAndExport` / CLI `edit-task` / `run-export` / MCP `jianying_edit_task`。目标草稿必须在剪映中**未打开**（工作流先改 canonical `draft_info.json`，落盘后再打开；已打开会抛 `DRAFT_IS_OPEN_IN_EDITOR`）。
 - **真实导出底座**：`NativeBridgeClient` 继续负责建草稿、打开/切换草稿、读取 `/editor/state` 与 `preview.durationUs`、`start_export` 导出与 `export_status` 轮询；空时间线默认以 `EMPTY_TIMELINE` 拦截。
@@ -98,7 +98,7 @@ flowchart LR
 3. `player/create {kind:"draft",serviceGeneration:1}` → `sessionId`；`player/load {draftPath, workspacePath}` 加载真实 App 草稿目录。
 4. blueprint workspace 先写入 5 个模板文件（`blueprint.json` / `target_draft.xml` / `current_draft.xml` / `resource_map.json` / `id_map.json`）；`edit/syncBlueprint` job 把真实草稿读成 XML（`current_draft.xml` / `target_draft.xml`）并返回 `segment_count`、`revision`。
 5. 编辑操作全部走 `edit` job 协议（`job/submitOperation` → 轮询 `job/getSummary` → `job/getOperationResult` → `job/ackOperationResult`）：
-   - `add_video`：`runLyraCommand args:["draft","edit","--ref","local://<name>","--add","type=video;resource=local://<abs>"]` → 返回 `draftChanged:true, revision, draftSnapshot` → `draft/writeFile` 写回草稿 `draft_info.json`（原生自动加密，返回 `{accepted:true,cipherType:256,encrypted:true}`）；随后实现会 `refreshSession()`（destroy/create/load/sync）刷新 workspace。
+   - `add_video`：`runLyraCommand args:["draft","edit","--ref","local://<name>","--add","type=video;resource=local://<abs>"]` → 返回 `draftChanged:true, revision, draftSnapshot` → `draft/writeFile` 写回草稿 `draft_info.json`（原生自动加密，返回 `{accepted:true,cipherType:256,encrypted:true}`）；随后实现会 `refreshSession()`（destroy/create/load/sync）刷新 workspace。草稿已有片段时，后续 `add_video` 改为先 `draft blueprint resource --import` 导入素材，再用 `draft blueprint selection` 把 `<video>` 片段 `appendXml` 到 `<main>` 末尾（再次 `--add` 会把片段放到 `<multi>` 轨的 t=0），支持可选 `materialStartMs`/`durationMs`。
    - `add_image`：`runLyraCommand "draft blueprint resource --workspace <ws> --import '[{\"path\":\"<abs>\"}]'"` 绑定 `asset_id`（如 `image1`）→ `draft blueprint selection --workspace <ws> --ref local://<name> --selection 'draft.select("multi").appendXml(`<image .../>`);'` → `applyBlueprintTarget` → `draft/writeFile` → 从 `current_draft.xml` 校验 `ref="image1"`。
    - `add_text`：同一 selection/apply 路径，写入绝对布局 `<text>` 片段（`layout="absolute" x y scale rotation max_width=-1 max_height=-1`）→ `applyBlueprintTarget` → `draft/writeFile` → 解码回读 XML 校验文本内容。
 6. 工作流随后用 `NativeBridgeClient.openDraft({projectId, confirmSwitch:true})` 让剪映打开已落盘草稿，读取 `/editor/state` 验证 `preview.durationUs > 0`，调用 `startExport` 并轮询到 `status:"completed"`。
@@ -117,11 +117,14 @@ flowchart LR
 ### 安装与分发
 
 ```bash
-npm install -g ./dist/jianying-blueprint-kit-0.4.0.tgz   # 提供 jianying-blueprint-kit 与 jianying-mcp
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .   # 提供 jianying-blueprint-kit 与 jianying-mcp
 jianying-blueprint-kit --help
 which jianying-mcp
 # 或作为项目依赖
-npm install ./dist/jianying-blueprint-kit-0.4.0.tgz
+npm install /path/to/JianYing-agent-CLI
+# 如需 tgz 分发包，可在仓库根目录执行 npm pack，生成 jianying-blueprint-kit-0.4.0.tgz 后再安装
 ```
 
 ### 30 秒上手：新草稿 → 外部直接编辑 → 导出（无内置 Agent）
@@ -162,7 +165,7 @@ const task = await runDirectEditTask({ projectId, operations: [{ type: 'add_text
 
 | type | 必填 | 可选（默认值） | 说明 |
 |---|---|---|---|
-| `add_video` | `path` 绝对存在文件 | — | 把完整源视频追加到主轨 |
+| `add_video` | `path` 绝对存在文件 | `materialStartMs`(0)、`durationMs`(素材时长) | 把源视频追加到主轨；后续 `add_video` 按顺序接到主轨末尾。可选参数用于后续追加的片段（空草稿的第一段用完整源视频建主轨）；`durationMs` 无法从素材判断且未安装 ffprobe 时需显式传入 |
 | `add_image` | `path` 绝对存在文件 | `startMs`(0)、`durationMs`(3000) | 叠加到 `multi` 轨；透明标题建议整画布 PNG（如 1080×1920）；原生回读会归一化为居中铺满 |
 | `add_text` | `text` 非空字符串 | `startMs`(0)、`durationMs`(3000)、`size`(12)、`color`("#FFFFFF")、`bold`(true)、`x`(0)、`y`(0.32)、`scale`(1)、`rotation`(0) | 绝对布局文字，避开 `-100707 static-layout`；原生回读归一化为 `offset_y="16%"`（`y=0.32`），按文本断言 |
 
@@ -259,7 +262,7 @@ jianying-blueprint-kit status --ref local://my-draft
 | `start()` / `close()` | 启动并等待 health `ready:true, editOperationProtocol:1`；关闭会话/gateway/子进程/socket |
 | `openDraft({draftDir, workspaceDir?})` | 校验目录、初始化 workspace 5 文件、`player/create`、`player/load`、`syncBlueprint`；返回会话信息与 XML |
 | `sync()` / `refreshSession()` / `closeSession()` | 重新 sync / destroy+reopen / 销毁会话 |
-| `runCommand(args,{expectedRevision?,timeoutMs?})` / `addVideo({path})` / `addImage({path,startMs?,durationMs?})` / `addText({text,...})` | 嵌入 Lyra 命令与三类结构化操作（含落盘、回读校验） |
+| `runCommand(args,{expectedRevision?,timeoutMs?})` / `addVideo({path,materialStartMs?,durationMs?})` / `addImage({path,startMs?,durationMs?})` / `addText({text,...})` | 嵌入 Lyra 命令与三类结构化操作（含落盘、回读校验） |
 | `readXml()` / `readTargetXml()` / `getSessionInfo()` | 读取 `current_draft.xml` / `target_draft.xml` / `{sessionId,draftDir,draftRef,workspaceDir,revision,baseRevision,segmentCount,needsRefresh}` |
 | `initBlueprintWorkspace(dir)`、`buildOverlayImageXml(...)`、`buildAbsoluteTextXml(...)` | workspace 模板与 XML 片段构造 |
 | `VideoEditorGateway(endpoint,{jobTimeoutMs?,pollMs?,onDebug?})` | 底层 Unix socket JSONL 客户端：`getHealth()` / `request(domain,operation,params,opts)` / `runEditJob(operation,targetId,params,opts)` / `close()` |
@@ -309,7 +312,7 @@ const readback = await kit.readNative('local://my-draft');
 | `jianying_run_create_edit_and_export` | 新建 → 原生运行时直接编辑落盘 → 打开 → 校验 `durationUs>0` → 导出并轮询 | `name`、`operations`、`directory` | `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs` |
 
 `operations` 的 JSON Schema：`type:"array", minItems:1, maxItems:50`，`items.oneOf` 为三种对象（均 `additionalProperties:false`）：
-- `{"type":"add_video","path":"/abs/main.mp4"}`
+- `{"type":"add_video","path":"/abs/main.mp4","materialStartMs":0,"durationMs":2000}`（`materialStartMs`/`durationMs` 可选）
 - `{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000}`（`startMs`/`durationMs` 可选）
 - `{"type":"add_text","text":"标题","startMs":0,"durationMs":3000,"size":12,"color":"#FFFFFF","bold":true,"x":0,"y":0.32,"scale":1,"rotation":0}`（除 `text` 外均可选）
 
