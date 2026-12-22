@@ -21,7 +21,7 @@
 
 ---
 
-> Package, CLI and MCP names: `jianying-blueprint-kit`, `jianying-blueprint-kit`, `jianying-mcp`. Not yet published to npm, and no v0.4.0 release package is available yet; install from this repository's source.
+> Package, CLI and MCP names: `jianying-blueprint-kit`, `jianying-blueprint-kit`, `jianying-mcp`. Not yet published to npm; the v0.4.0 package can be downloaded from the [Release](https://github.com/bear-0329/JianYing-agent-CLI/releases/tag/v0.4.0).
 
 ## Introduction
 
@@ -107,14 +107,18 @@ flowchart LR
 ### Install
 
 ```bash
-git clone https://github.com/bear-0329/JianYing-agent-CLI.git
-cd JianYing-agent-CLI
-npm install -g .   # provides jianying-blueprint-kit and jianying-mcp
+# download the v0.4.0 release package
+curl -L -o jianying-blueprint-kit-0.4.0.tgz https://github.com/bear-0329/JianYing-agent-CLI/releases/download/v0.4.0/jianying-blueprint-kit-0.4.0.tgz
+npm install -g ./jianying-blueprint-kit-0.4.0.tgz   # provides jianying-blueprint-kit and jianying-mcp
 jianying-blueprint-kit --help
 which jianying-mcp
-# or as a project dependency
+
+# or install from this repository's source
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .
+# as a project dependency
 npm install /path/to/JianYing-agent-CLI
-# for a tgz package, run npm pack in the repository root to produce jianying-blueprint-kit-0.4.0.tgz, then install it
 ```
 
 ### 30-second start: new draft → direct external edit → export (no built-in agent)

@@ -31,16 +31,19 @@ description: 驱动 macOS 剪映专业版（JianYing Pro 12，实测构建 13700
 ## 安装
 
 ```bash
-# 从本仓库源码全局安装 CLI 与 MCP Server（提供 jianying-blueprint-kit 与 jianying-mcp 命令）
-git clone https://github.com/bear-0329/JianYing-agent-CLI.git
-cd JianYing-agent-CLI
-npm install -g .
+# 从 v0.4.0 Release 下载安装包，全局安装 CLI 与 MCP Server（提供 jianying-blueprint-kit 与 jianying-mcp 命令）
+curl -L -o jianying-blueprint-kit-0.4.0.tgz https://github.com/bear-0329/JianYing-agent-CLI/releases/download/v0.4.0/jianying-blueprint-kit-0.4.0.tgz
+npm install -g ./jianying-blueprint-kit-0.4.0.tgz
 jianying-blueprint-kit --help
 which jianying-mcp
 
+# 或从本仓库源码全局安装
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .
+
 # 或在 AI 的项目里作为依赖
 npm install /path/to/JianYing-agent-CLI
-# 如需 tgz 分发包，可在仓库根目录执行 npm pack 生成
 ```
 
 ```js

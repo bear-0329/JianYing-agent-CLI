@@ -31,7 +31,7 @@
 
 ---
 
-> npm 包名与 CLI 命令均为 `jianying-blueprint-kit`。目前尚未发布至 npm，也尚无 v0.4.0 的 Release 分发包，请从本仓库源码安装使用。
+> npm 包名与 CLI 命令均为 `jianying-blueprint-kit`。目前尚未发布至 npm，v0.4.0 安装包可从 [Release](https://github.com/bear-0329/JianYing-agent-CLI/releases/tag/v0.4.0) 下载。
 
 ## 简介
 
@@ -117,14 +117,18 @@ flowchart LR
 ### 安装与分发
 
 ```bash
-git clone https://github.com/bear-0329/JianYing-agent-CLI.git
-cd JianYing-agent-CLI
-npm install -g .   # 提供 jianying-blueprint-kit 与 jianying-mcp
+# 从 v0.4.0 Release 下载安装包
+curl -L -o jianying-blueprint-kit-0.4.0.tgz https://github.com/bear-0329/JianYing-agent-CLI/releases/download/v0.4.0/jianying-blueprint-kit-0.4.0.tgz
+npm install -g ./jianying-blueprint-kit-0.4.0.tgz   # 提供 jianying-blueprint-kit 与 jianying-mcp
 jianying-blueprint-kit --help
 which jianying-mcp
-# 或作为项目依赖
+
+# 或从本仓库源码安装
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .
+# 作为项目依赖
 npm install /path/to/JianYing-agent-CLI
-# 如需 tgz 分发包，可在仓库根目录执行 npm pack，生成 jianying-blueprint-kit-0.4.0.tgz 后再安装
 ```
 
 ### 30 秒上手：新草稿 → 外部直接编辑 → 导出（无内置 Agent）
