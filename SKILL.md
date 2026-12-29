@@ -9,7 +9,7 @@ description: 驱动 macOS 剪映专业版（JianYing Pro 12，实测构建 13700
 
 | 目标 | 用哪个 | 说明 |
 |---|---|---|
-| 外部自研 Agent 直接编辑真实草稿（加主轨视频、透明 PNG 贴图、绝对布局文字）、打开预览、导出 MP4 | `src/draft-runtime.mjs`（`DraftRuntimeClient`）+ `src/external-workflow.mjs`（`runDirectCreateEditAndExport` / `runDirectEditAndExport` / `runDirectEditTask` / `editDraftDirect`） | 直接启动并驱动剪映 App 自带的本地 `videoeditor-service`（Unix socket JSONL，`player/create`/`load`、`edit/syncBlueprint`、`edit/runLyraCommand`、`edit/applyBlueprintTarget`、`draft/writeFile`）。**不调用 `POST /editor/task`、不经过内置 Studio Agent、不消耗 Agent 积分或模型额度**。草稿编辑期间必须未在剪映编辑器中打开；工作流落盘后再打开它校验 `preview.durationUs>0` 并导出 |
+| 外部自研 Agent 直接编辑真实草稿（设置画布、加主轨视频、独立音频、透明 PNG 贴图、绝对布局文字）、打开预览、导出 MP4 | `src/draft-runtime.mjs`（`DraftRuntimeClient`）+ `src/external-workflow.mjs`（`runDirectCreateEditAndExport` / `runDirectEditAndExport` / `runDirectEditTask` / `editDraftDirect`） | 直接启动并驱动剪映 App 自带的本地 `videoeditor-service`（Unix socket JSONL，`player/create`/`load`、`edit/syncBlueprint`、`edit/runLyraCommand`、`edit/applyBlueprintTarget`、`draft/writeFile`）。**不调用 `POST /editor/task`、不经过内置 Studio Agent、不消耗 Agent 积分或模型额度**。草稿编辑期间必须未在剪映编辑器中打开；工作流落盘后再打开它校验 `preview.durationUs>0` 并导出 |
 | 真实草稿的创建、打开、preview 读取、导出与原生桥 HTTP 契约 | `NativeBridgeClient`（`src/native-bridge.mjs`） | `createDraft` / `openDraft` / `getEditorState` / `getPreviewState` / `startExport` 是直接编辑工作流仍依赖的底座。其 `submitEditTask` / `waitForEditTask` / `runEditAndExport` / `runCreateEditAndExport` 是**兼容保留的旧内置 Studio Agent 路径**，MCP/CLI 不再调用；新代码不要作为默认编辑路径 |
 | 蓝图层 shadow 护栏、主轨 seed、`err_code`+回读断言、绝对布局文字模板、透明 PNG 贴图叠加 | `BlueprintKit`（`src/blueprint-kit.mjs`） | 需要 `lyra-cli` 在**已授权宿主 shell** 中运行；裸终端返回 `-100015 unauthorized host process`。只写 lyra shadow/workspace，**不会**让剪映编辑器 UI 出现内容，不能单独作为导出前最终落盘 |
 
@@ -55,17 +55,31 @@ import {
 } from 'jianying-blueprint-kit';
 ```
 
+## 本次源码更新
+
+在当前文档基线之上，这次源码更新扩展了结构化操作，包版本仍为 v0.4.0。已发布安装包继续从 GitHub Release 的 v0.4.0 下载；下列新能力需要从本仓库源码安装。
+
+- 新增 `set_canvas {width,height}`：设置画布宽高（整数 ≥16）。
+- 新增 `add_audio {path,startMs?,durationMs?,materialStartMs?,volume?,fadeInMs?,fadeOutMs?,keyframes?}`：独立音频落到 `multi` 轨；`volume` 默认 100（0–1000）；`keyframes` 为 `[{timeMs,volume}]`。
+- `add_image` 新增可选 `fadeInMs` / `fadeOutMs`（alpha 关键帧；单侧不超过片段时长一半）。
+- 操作上限由 50 提高到 200。
+- 真实运行时在操作数大于 2 时：空草稿若首项为 `add_video` 先建主轨，其余操作走 `applyBatch` 一次提交。`applyBatch` 要求主轨已存在。素材导入每批最多 20 个路径。
+- MCP `operations` schema 同步为 5 种 type，`maxItems` 为 200。
+- 后续 `add_video` 仍按顺序追加到主轨末尾，并继续支持可选 `materialStartMs` / `durationMs`。
+
 ## 直接外部编辑（推荐主路径）
 
-### 结构化操作 `operations`（1–50 项，按顺序执行）
+### 结构化操作 `operations`（1–200 项，按顺序执行）
 
 | type | 必填 | 可选 | 说明 |
 |---|---|---|---|
+| `set_canvas` | `width`、`height`（整数 ≥16） | — | 设置草稿画布宽高，例如横屏 1920×1080、竖屏 1080×1920；写入后回读校验 |
 | `add_video` | `path`（绝对存在文件） | `materialStartMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认素材时长） | 把源视频追加到主轨：空草稿的第一段用原生 `draft edit --add type=video;resource=local://<abs>` 建主轨（完整源视频）；草稿已有片段时，后续 `add_video` 改为 `draft blueprint resource --import` + `draft blueprint selection` 把 `<video>` 片段按顺序 `appendXml` 到 `<main>` 末尾，可选参数对这类后续片段生效 |
-| `add_image` | `path`（绝对存在文件） | `startMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认 3000） | 原生 `draft blueprint resource --import` + `draft blueprint selection` 把图片/透明 PNG 叠加到 `multi` 轨；标题建议整画布透明 PNG（如 1080×1920）。原生会归一化为居中铺满（`align-self/justify-self=center; width/height=100%`） |
+| `add_audio` | `path`（绝对存在文件） | `startMs` 默认 0、`durationMs` 默认素材时长、`materialStartMs` 默认 0、`volume` 默认 100（0–1000）、`fadeInMs`/`fadeOutMs` 默认 0、`keyframes` 为 `[{timeMs,volume}]` | 导入音频后把 `<audio>` 片段追加到 `multi` 轨，可带音量、`<fade>` 与音量关键帧；时长按素材剩余长度裁剪 |
+| `add_image` | `path`（绝对存在文件） | `startMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认 3000）、`fadeInMs`/`fadeOutMs`（整数 ≥0，默认 0） | 原生 `draft blueprint resource --import` + `draft blueprint selection` 把图片/透明 PNG 叠加到 `multi` 轨；标题建议整画布透明 PNG（如 1080×1920）。原生会归一化为居中铺满（`align-self/justify-self=center; width/height=100%`）。淡入淡出写入 alpha 关键帧 |
 | `add_text` | `text`（非空字符串） | `startMs` 默认 0、`durationMs` 默认 3000、`size` 默认 12、`color` 默认 `#FFFFFF`、`bold` 默认 true、`x` 默认 0、`y` 默认 0.32、`scale` 默认 1、`rotation` 默认 0 | 用绝对布局模板写入文字（`layout="absolute" x y scale rotation max_width=-1 max_height=-1`，不触发 `-100707 static-layout`）；原生回读归一化为 `align-self/justify-self=center; offset_y="16%"`（`y=0.32` → 16%），按解码文本断言，不按像素 |
 
-路径必须绝对且文件存在；未知字段/未知 type/越界数值抛 `INVALID_OPERATIONS`。媒体文件请保持原地可达（当前 POC/实现不搬迁素材到草稿目录；见「已知实测坑」）。
+路径必须绝对且文件存在；未知字段/未知 type/越界数值抛 `INVALID_OPERATIONS`。媒体文件请保持原地可达（当前 POC/实现不搬迁素材到草稿目录；见「已知实测坑」）。操作数大于 2 且使用真实 `DraftRuntimeClient` 时，工作流会尽量走 `applyBatch` 批量落盘。
 
 ### 高层工作流（`src/external-workflow.mjs`）
 
@@ -80,7 +94,7 @@ import {
 
 `exportOptions`：`{directory（绝对必填）, title?, resolution?, format?（默认 MP4）, frameRate?, outputs?（默认 ['video']）}`；合法取值同 `NativeBridgeClient.startExport`。`runtimeOptions` 可传 `{appPath, endpoint, workspaceRoot, logPath, pollMs, jobTimeoutMs, startupTimeoutMs}`；`workspaceDir` 指定 blueprint workspace（默认 `$TMPDIR/jianying-blueprint-kit-workspaces/<draft>-<hash>`）。`onProgress({index,total,type,result})` 可选。
 
-关键错误码：`INVALID_OPERATIONS` / `INVALID_EXPORT_OPTIONS` / `INVALID_PROJECT_ID` / `DRAFT_DIRECTORY_INVALID` / `DRAFT_DIRECTORY_UNRESOLVED` / `DRAFT_NOT_FOUND` / `DRAFT_IS_OPEN_IN_EDITOR` / `EMPTY_TIMELINE` / `DRAFT_RUNTIME_UNAVAILABLE` / `DRAFT_RUNTIME_HANDSHAKE_FAILED` / `DRAFT_RUNTIME_JOB_FAILED` / `DRAFT_RUNTIME_TIMEOUT` / `DRAFT_SYNC_FAILED` / `DRAFT_COMMAND_FAILED` / `DRAFT_APPLY_FAILED` / `DRAFT_COMMIT_FAILED` / `DRAFT_READBACK_MISMATCH` / `INVALID_OPERATION_PATH` / `INVALID_OPTIONS`。全部抛 `BlueprintKitError`（带 `.code` 与附加字段）。
+关键错误码：`INVALID_OPERATIONS` / `INVALID_EXPORT_OPTIONS` / `INVALID_PROJECT_ID` / `DRAFT_DIRECTORY_INVALID` / `DRAFT_DIRECTORY_UNRESOLVED` / `DRAFT_NOT_FOUND` / `DRAFT_IS_OPEN_IN_EDITOR` / `EMPTY_TIMELINE` / `DRAFT_RUNTIME_UNAVAILABLE` / `DRAFT_RUNTIME_HANDSHAKE_FAILED` / `DRAFT_RUNTIME_JOB_FAILED` / `DRAFT_RUNTIME_TIMEOUT` / `DRAFT_SYNC_FAILED` / `DRAFT_COMMAND_FAILED` / `DRAFT_APPLY_FAILED` / `DRAFT_COMMIT_FAILED` / `DRAFT_READBACK_MISMATCH` / `DRAFT_BATCH_REQUIRES_SEEDED_MAIN` / `INVALID_OPERATION_PATH` / `INVALID_OPTIONS`。全部抛 `BlueprintKitError`（带 `.code` 与附加字段）。
 
 ```js
 import { runDirectCreateEditAndExport } from 'jianying-blueprint-kit';
@@ -107,7 +121,9 @@ const runtime = new DraftRuntimeClient({ appPath?, endpoint?, workspaceRoot?, lo
 try {
   const opened = await runtime.openDraft({ draftDir: '/abs/.../com.lveditor.draft/<draft>' }); // player/create + player/load + syncBlueprint
   await runtime.addVideo({ path: '/abs/main.mp4' });            // 空草稿：runLyraCommand draft edit --add + draft/writeFile（落盘后标记 needsRefresh）；已有片段：resource import + selection 追加到 <main> 末尾。可选 materialStartMs/durationMs
-  await runtime.addImage({ path: '/abs/title.png', durationMs: 3000 }); // 自动 refreshSession → resource import → selection → applyBlueprintTarget → writeFile → 回读 ref 校验
+  await runtime.setCanvasSize({ width: 1080, height: 1920 });  // 改写 <draft width height> → apply → 回读校验
+  await runtime.addAudio({ path: '/abs/bgm.mp3', volume: 40, fadeInMs: 500, fadeOutMs: 800 }); // 导入音频 → 追加到 multi → 回读 ref 校验
+  await runtime.addImage({ path: '/abs/title.png', durationMs: 3000, fadeInMs: 300, fadeOutMs: 300 }); // 自动 refreshSession → resource import → selection → applyBlueprintTarget → writeFile → 回读 ref 校验
   await runtime.addText({ text: '标题', size: 12, color: '#FFFFFF', y: 0.32 }); // selection → applyBlueprintTarget → writeFile → 回读解码文本校验
   const info = runtime.getSessionInfo(); // {sessionId,draftDir,draftRef,workspaceDir,revision,baseRevision,segmentCount,needsRefresh}
   const xml = runtime.readXml();         // workspace/current_draft.xml
@@ -116,7 +132,7 @@ try {
 } finally { await runtime.close(); } // destroy 会话 + 关闭 gateway + SIGTERM(1.8s 后 SIGKILL) standalone service + 清 socket
 ```
 
-其他方法：`start()`、`openDraft({draftDir, workspaceDir?})`、`closeSession()`、`refreshSession()`、`readTargetXml()`、`sync()`、`runCommand(args,{expectedRevision?,timeoutMs?})`、`addVideo`、`addImage`、`addText`、`getSessionInfo`、`readXml`、`close`。构造时可注入 `gateway`（实现 `getHealth()` / `request(domain,operation,params,opts)` / `runEditJob(operation,targetId,params,opts)` / `close()`）用于测试或复用已有 `VideoEditorGateway(endpoint)`。
+其他方法：`start()`、`openDraft({draftDir, workspaceDir?})`、`closeSession()`、`refreshSession()`、`readTargetXml()`、`sync()`、`runCommand(args,{expectedRevision?,timeoutMs?})`、`setCanvasSize`、`addVideo`、`addAudio`、`addImage`、`addText`、`applyBatch`、`getSessionInfo`、`readXml`、`close`。构造时可注入 `gateway`（实现 `getHealth()` / `request(domain,operation,params,opts)` / `runEditJob(operation,targetId,params,opts)` / `close()`）用于测试或复用已有 `VideoEditorGateway(endpoint)`。`applyBatch(ops)` 在主轨已存在时一次导入素材、改写 `target_draft.xml` 并提交；主轨为空时抛 `DRAFT_BATCH_REQUIRES_SEEDED_MAIN`。
 
 运行时内部协议（排查/二次集成用；实测剪映 12.0.0 build 13700）：
 - Unix socket 换行分隔 JSON，`protocolVersion:1`；每连接先发 `system/health` 握手 `params:{controlTransport:"persistent-jsonl-v1",controlLane:<lane>}`；lane 分 `control` / `bulk` / `observation`。
@@ -194,7 +210,7 @@ jianying-blueprint-kit status --ref local://my-draft
   3. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true）——**外部 Agent 直接编辑**：目标草稿必须未打开；结构化操作由原生 `videoeditor-service` 运行时落盘，随后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
   4. `jianying_export`（必填 `projectId`、`directory` 绝对路径；可选 `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs`）——先校验非空时间线，再导出并轮询
   5. `jianying_run_create_edit_and_export`（必填 `name`、`operations`、`directory`；可选 `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs`）——新建草稿 → 原生运行时直接编辑落盘 → 打开 → 校验 `preview.durationUs>0` → 导出 MP4 并轮询完成；返回 `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`
-- `operations` schema：`array`（1–50 项），每项为 `oneOf`：`{type:"add_video",path,materialStartMs?,durationMs?}` / `{type:"add_image",path,startMs?,durationMs?}` / `{type:"add_text",text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}`；所有 `additionalProperties:false`。
+- `operations` schema：`array`（1–200 项），每项为 `oneOf`：`{type:"set_canvas",width,height}` / `{type:"add_video",path,materialStartMs?,durationMs?}` / `{type:"add_audio",path,startMs?,durationMs?,materialStartMs?,volume?,fadeInMs?,fadeOutMs?,keyframes?}` / `{type:"add_image",path,startMs?,durationMs?,fadeInMs?,fadeOutMs?}` / `{type:"add_text",text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}`；所有 `additionalProperties:false`。
 - 成功返回 `content[0].text` 为 `{"ok":true,...}` JSON；参数校验失败或 `BlueprintKitError` 返回 `{"isError":true,"content":[{"type":"text","text":"{\"ok\":false,\"code\":\"...\",\"message\":\"...\"}"}]}`，MCP 进程不崩溃；参数校验错误码 `INVALID_ARGUMENTS`，运行时业务错误保留原码（如 `DRAFT_IS_OPEN_IN_EDITOR`、`EMPTY_TIMELINE`、`DRAFT_COMMAND_FAILED`）。
 - 接入 Cursor / Claude Desktop：`npm install -g .` 后把 `which jianying-mcp` 绝对路径填入 `mcpServers.<name>.command`，`args: []`；或 `command:"/abs/node", args:["/abs/repo/src/mcp.mjs"]`；建议显式 `env.JIANYING_NATIVE_BRIDGE_DISCOVERY`。示例见 `README.md`。
 
@@ -213,7 +229,7 @@ npm test   # node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs
 
 1. **内部私有协议**：`videoeditor-service` 的 socket 路径、握手字段、`edit` 操作名随剪映版本可能变化（实测 12.0.0 build 13700）。包内隔离在 `src/draft-runtime.mjs`；升级需回归，不匹配时抛 `DRAFT_RUNTIME_*` 错误而非静默降级。
 2. **草稿打开状态**：外部编辑期间目标草稿必须在剪映中**未打开**（编辑的是 canonical `draft_info.json`，打开时 App 持有 `.locked` 并可能覆盖）；工作流编辑落盘后再 `openDraft({confirmSwitch:true})` 打开，因此会切走当前打开草稿。已打开目标会抛 `DRAFT_IS_OPEN_IN_EDITOR`（附 `projectId`/`openProjectId`）。
-3. **媒体资源**：`add_video`/`add_image` 引用绝对路径素材，当前实现不搬迁/归档进草稿目录，跳过宿主 `hge` 的 media prepare；本机路径有效时剪映打开/导出正常。请保持素材文件原地可达；移动/删除源文件会导致草稿离线媒体。
+3. **媒体资源**：`add_video`/`add_audio`/`add_image` 引用绝对路径素材，当前实现不搬迁/归档进草稿目录，跳过宿主 `hge` 的 media prepare；本机路径有效时剪映打开/导出正常。请保持素材文件原地可达；移动/删除源文件会导致草稿离线媒体。
 4. **文本布局**：语义布局（`justify-self/align-self/padding-bottom`）在 headless 触发 `-100707 static-layout`；绝对布局模板已实测绕过，但原生回读归一化为 `align-self/justify-self=center; offset_y=16%`（`y=0.32`），不要按像素断言。透明 PNG 标题/花字贴图是最稳的排版路线（整画布透明 PNG）。
 5. **空时间线**：`start_export` 空时间线原生返回 409 `window_not_ready`/弹「无法导出，时间线为空」；内核在调用前用 `preview.durationUs<=0` 拦截为 `EMPTY_TIMELINE`。
 6. **`BlueprintKit` shadow 限制**：通过 `lyra-cli` 写入只落在 `<hub草稿>/.agent/w/<ref>/draft_info.json`，剪映 UI 看不到，无法直接导出；真实落盘必须走 `DraftRuntimeClient`/`runDirect*`（或兼容保留的旧内置 Studio Agent 路径）。

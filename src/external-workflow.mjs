@@ -15,7 +15,7 @@ import { NativeBridgeClient } from './native-bridge.mjs';
 import { DraftRuntimeClient } from './draft-runtime.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
-export const MAX_OPERATIONS = 50;
+export const MAX_OPERATIONS = 200;
 
 function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
@@ -72,8 +72,10 @@ export async function resolveDraftDirectory({ projectId, draftName, draftsRoot =
 }
 
 const OPERATION_KEYS = {
+  set_canvas: ['type', 'width', 'height'],
   add_video: ['type', 'path', 'materialStartMs', 'durationMs'],
-  add_image: ['type', 'path', 'startMs', 'durationMs'],
+  add_audio: ['type', 'path', 'startMs', 'durationMs', 'materialStartMs', 'volume', 'fadeInMs', 'fadeOutMs', 'keyframes'],
+  add_image: ['type', 'path', 'startMs', 'durationMs', 'fadeInMs', 'fadeOutMs'],
   add_text: ['type', 'text', 'startMs', 'durationMs', 'size', 'color', 'bold', 'x', 'y', 'scale', 'rotation'],
 };
 
@@ -111,6 +113,11 @@ export function validateOperations(operations) {
       throw fail('INVALID_OPERATIONS', `operations[${index}].type must be one of: ${Object.keys(OPERATION_KEYS).join(', ')}`);
     }
     checkOperationKeys(raw, index, type);
+    if (type === 'set_canvas') {
+      if (!Number.isInteger(raw.width) || raw.width < 16) throw fail('INVALID_OPERATIONS', `operations[${index}].width must be an integer >= 16`);
+      if (!Number.isInteger(raw.height) || raw.height < 16) throw fail('INVALID_OPERATIONS', `operations[${index}].height must be an integer >= 16`);
+      return { type, width: raw.width, height: raw.height };
+    }
     if (type === 'add_video') {
       checkAbsFile(raw.path, index, 'path');
       checkOptionalNumber(raw, 'materialStartMs', index, { integer: true, min: 0 });
@@ -121,14 +128,48 @@ export function validateOperations(operations) {
         ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
       };
     }
+    if (type === 'add_audio') {
+      checkAbsFile(raw.path, index, 'path');
+      checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
+      checkOptionalNumber(raw, 'durationMs', index, { integer: true, min: 1 });
+      checkOptionalNumber(raw, 'materialStartMs', index, { integer: true, min: 0 });
+      checkOptionalNumber(raw, 'volume', index, { min: 0, max: 1000 });
+      checkOptionalNumber(raw, 'fadeInMs', index, { integer: true, min: 0 });
+      checkOptionalNumber(raw, 'fadeOutMs', index, { integer: true, min: 0 });
+      let keyframes;
+      if (raw.keyframes !== undefined) {
+        if (!Array.isArray(raw.keyframes)) throw fail('INVALID_OPERATIONS', `operations[${index}].keyframes must be an array`);
+        keyframes = raw.keyframes.map((k, ki) => {
+          if (!k || typeof k !== 'object' || Array.isArray(k)) throw fail('INVALID_OPERATIONS', `operations[${index}].keyframes[${ki}] must be an object`);
+          if (!Number.isInteger(k.timeMs) || k.timeMs < 0) throw fail('INVALID_OPERATIONS', `operations[${index}].keyframes[${ki}].timeMs must be an integer >= 0`);
+          if (typeof k.volume !== 'number' || !Number.isFinite(k.volume) || k.volume < 0 || k.volume > 1000) throw fail('INVALID_OPERATIONS', `operations[${index}].keyframes[${ki}].volume must be a number in 0..1000`);
+          return { timeMs: k.timeMs, volume: k.volume };
+        });
+      }
+      return {
+        type,
+        path: resolve(raw.path),
+        ...(raw.startMs !== undefined ? { startMs: raw.startMs } : {}),
+        ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
+        ...(raw.materialStartMs !== undefined ? { materialStartMs: raw.materialStartMs } : {}),
+        ...(raw.volume !== undefined ? { volume: raw.volume } : {}),
+        ...(raw.fadeInMs !== undefined ? { fadeInMs: raw.fadeInMs } : {}),
+        ...(raw.fadeOutMs !== undefined ? { fadeOutMs: raw.fadeOutMs } : {}),
+        ...(keyframes !== undefined ? { keyframes } : {}),
+      };
+    }
     if (type === 'add_image') {
       checkAbsFile(raw.path, index, 'path');
       checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
       checkOptionalNumber(raw, 'durationMs', index, { integer: true, min: 1 });
+      checkOptionalNumber(raw, 'fadeInMs', index, { integer: true, min: 0 });
+      checkOptionalNumber(raw, 'fadeOutMs', index, { integer: true, min: 0 });
       return {
         type, path: resolve(raw.path),
         ...(raw.startMs !== undefined ? { startMs: raw.startMs } : {}),
         ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
+        ...(raw.fadeInMs !== undefined ? { fadeInMs: raw.fadeInMs } : {}),
+        ...(raw.fadeOutMs !== undefined ? { fadeOutMs: raw.fadeOutMs } : {}),
       };
     }
     // add_text
@@ -205,20 +246,68 @@ export async function editDraftDirect({
     const session = await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
     const results = [];
     const counts = { add_video: 0, add_image: 0, add_text: 0 };
-    for (let i = 0; i < ops.length; i++) {
+    let startIndex = 0;
+
+    // Fast path for real DraftRuntimeClient: seed <main> with ops[0] if needed,
+    // then apply all remaining operations in ONE batched blueprint commit
+    // (1 x 30s apply instead of N x 30s).
+    if (typeof runtime.applyBatch === 'function' && ops.length > 2) {
+      const currentInfo = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
+      if ((currentInfo?.segmentCount ?? 0) === 0 && ops[0].type === 'add_video') {
+        const first = ops[0];
+        const seedResult = await runtime.addVideo({
+          path: first.path,
+          ...(first.materialStartMs !== undefined ? { materialStartMs: first.materialStartMs } : {}),
+          ...(first.durationMs !== undefined ? { durationMs: first.durationMs } : {}),
+        });
+        counts[first.type] = (counts[first.type] ?? 0) + 1;
+        results.push({ index: 0, type: first.type, ...seedResult });
+        if (typeof onProgress === 'function') {
+          try { onProgress({ index: 0, total: ops.length, type: first.type, result: seedResult }); } catch { /* ignore */ }
+        }
+        startIndex = 1;
+      }
+      const batchOps = ops.slice(startIndex);
+      if (batchOps.length > 0) {
+        const batchResults = await runtime.applyBatch(batchOps);
+        for (let j = 0; j < batchResults.length; j++) {
+          const op = batchOps[j];
+          const res = batchResults[j];
+          counts[op.type] = (counts[op.type] ?? 0) + 1;
+          results.push({ index: startIndex + j, type: op.type, ...res });
+          if (typeof onProgress === 'function') {
+            try { onProgress({ index: startIndex + j, total: ops.length, type: op.type, result: res }); } catch { /* ignore */ }
+          }
+        }
+        startIndex = ops.length;
+      }
+    }
+
+    for (let i = startIndex; i < ops.length; i++) {
       const op = ops[i];
       let result;
-      if (op.type === 'add_video') result = await runtime.addVideo({
+      if (op.type === 'set_canvas') result = await runtime.setCanvasSize({ width: op.width, height: op.height });
+      else if (op.type === 'add_video') result = await runtime.addVideo({
         path: op.path,
         ...(op.materialStartMs !== undefined ? { materialStartMs: op.materialStartMs } : {}),
         ...(op.durationMs !== undefined ? { durationMs: op.durationMs } : {}),
       });
-      else if (op.type === 'add_image') result = await runtime.addImage({ path: op.path, ...(op.startMs !== undefined ? { startMs: op.startMs } : {}), ...(op.durationMs !== undefined ? { durationMs: op.durationMs } : {}) });
+      else if (op.type === 'add_audio') {
+        const { type: _type, ...audioOptions } = op;
+        result = await runtime.addAudio(audioOptions);
+      }
+      else if (op.type === 'add_image') result = await runtime.addImage({
+        path: op.path,
+        ...(op.startMs !== undefined ? { startMs: op.startMs } : {}),
+        ...(op.durationMs !== undefined ? { durationMs: op.durationMs } : {}),
+        ...(op.fadeInMs !== undefined ? { fadeInMs: op.fadeInMs } : {}),
+        ...(op.fadeOutMs !== undefined ? { fadeOutMs: op.fadeOutMs } : {}),
+      });
       else {
         const { type: _type, ...textOptions } = op;
         result = await runtime.addText(textOptions);
       }
-      counts[op.type]++;
+      counts[op.type] = (counts[op.type] ?? 0) + 1;
       results.push({ index: i, type: op.type, ...result });
       if (typeof onProgress === 'function') {
         try { onProgress({ index: i, total: ops.length, type: op.type, result }); } catch { /* observer errors must not break editing */ }

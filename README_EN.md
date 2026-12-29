@@ -29,10 +29,26 @@
 
 Starting with v0.4.0, the default editing path is no longer "send a natural-language prompt to JianYing's built-in Studio Agent". Instead, **your own external agent decides the edits and directly drives JianYing's bundled local `videoeditor-service` native runtime**, writes structured operations into the real draft and exports MP4 through JianYing's export engine. It never calls `POST /editor/task`, never goes through the built-in Studio Agent, and consumes no JianYing agent credits or LLM quota.
 
+## This source update
+
+This update lands on top of the current `main` documentation and keeps the v0.4.0 direct-edit path. The package version remains `0.4.0`. The published v0.4.0 package can still be downloaded from the [Release](https://github.com/bear-0329/JianYing-agent-CLI/releases/tag/v0.4.0). The new operations below are available after installing from this repository's source.
+
+What changed:
+
+1. **New `set_canvas`**: set draft canvas width/height (integers, both ≥16), for example landscape `1920×1080` or portrait `1080×1920`. The runtime writes `<draft width height>` and verifies the readback.
+2. **New `add_audio`**: append a local audio file to the `multi` track. Optional fields: `startMs`, `durationMs`, `materialStartMs`, `volume` (default 100, range 0–1000), `fadeInMs` / `fadeOutMs`, and volume keyframes `keyframes: [{timeMs, volume}]`. If `durationMs` is omitted, the source duration is used and then clamped to the remaining material length.
+3. **`add_image` fade in/out**: optional `fadeInMs` / `fadeOutMs` write alpha keyframes (fade-in 0→1, fade-out 1→0). Each fade is capped at half the clip duration.
+4. **Operation limit raised from 50 to 200**: `MAX_OPERATIONS` and MCP `operations.maxItems` are both 200.
+5. **Batched commit for longer lists**: when the real `DraftRuntimeClient` receives more than 2 operations, an empty draft whose first item is `add_video` seeds the main track first; remaining operations then go through `applyBatch` (one media import, one `target_draft.xml` edit, one `applyBlueprintTarget`). Media import is chunked at 20 paths per call to keep argv strings short.
+6. **MCP schema updated**: `jianying_edit_task` / `jianying_run_create_edit_and_export` now accept `set_canvas`, `add_video`, `add_audio`, `add_image`, and `add_text`.
+7. **Tests updated**: assertions that previously treated `add_audio` as an unknown type now use `add_sticker`; the MCP schema assertion now expects 5 operation types. The existing 63 unit tests still pass.
+
+Unchanged behavior: later `add_video` clips are still appended sequentially to the end of the main track, and optional `materialStartMs` / `durationMs` remain supported.
+
 ## Features
 
 - **Direct external-agent editing (v0.4.0 core)**: `DraftRuntimeClient` launches JianYing's own `videoeditor-service` (`Contents/Frameworks/bun` + `videoeditor_addon.node`, Unix-socket JSONL) and performs `player/create` → `player/load` → `edit/syncBlueprint` → `edit/runLyraCommand` (`draft edit` / `draft blueprint resource` / `draft blueprint selection`) → `edit/applyBlueprintTarget` → `draft/writeFile` (native encrypted persistence) → readback verification. No built-in LLM, no credits.
-- **Three structured edit operations**: `add_video` (video appended to the main track; later clips are appended sequentially to the end of the main track), `add_image` (multi-track image/transparent-PNG overlay via resource import + selection/apply), `add_text` (absolute-layout text avoiding `-100707 static-layout`). Ordered list of 1–50 operations.
+- **Five structured edit operations**: `set_canvas` (set canvas size), `add_video` (video appended to the main track; later clips are appended sequentially to the end of the main track), `add_audio` (independent multi-track audio with volume, fades, and volume keyframes), `add_image` (multi-track image/transparent-PNG overlay with optional fades), `add_text` (absolute-layout text avoiding `-100707 static-layout`). Ordered list of 1–200 operations; lists longer than 2 items use a batched commit on the real runtime.
 - **One-call output**: `runDirectCreateEditAndExport` / CLI `run-create-export` / MCP `jianying_run_create_edit_and_export` chains "create draft → direct runtime edit & commit → open in JianYing → verify `preview.durationUs > 0` → export MP4 and poll completion".
 - **Edit existing drafts**: `runDirectEditTask` / `runDirectEditAndExport` / CLI `edit-task` / `run-export` / MCP `jianying_edit_task`. The target draft must be **closed** in the editor (the workflow edits canonical `draft_info.json` while closed, then opens it; an open target fails with `DRAFT_IS_OPEN_IN_EDITOR`).
 - **Real export foundation**: `NativeBridgeClient` still handles draft creation, open/switch, `/editor/state` + `preview.durationUs`, `start_export` and `export_status` polling; empty timelines are blocked with `EMPTY_TIMELINE` before calling the native exporter.
@@ -44,7 +60,7 @@ Starting with v0.4.0, the default editing path is no longer "send a natural-lang
 ```mermaid
 flowchart LR
     subgraph YOUR["Your external agent (any LLM/rules/orchestration)"]
-        A["Decide operations: add_video / add_image / add_text"]
+        A["Decide operations: set_canvas / add_video / add_audio / add_image / add_text"]
     end
 
     subgraph WF["external-workflow.mjs · direct editing orchestration (no built-in agent)"]
@@ -89,8 +105,11 @@ flowchart LR
 4. The blueprint workspace is seeded with 5 template files (`blueprint.json` / `target_draft.xml` / `current_draft.xml` / `resource_map.json` / `id_map.json`). An `edit/syncBlueprint` job returns the draft as XML (`current_draft.xml` / `target_draft.xml`) plus `segment_count` and `revision`.
 5. All edit operations run as `edit` jobs (`job/submitOperation` → poll `job/getSummary` → `job/getOperationResult` → `job/ackOperationResult`):
    - `add_video`: `runLyraCommand args:["draft","edit","--ref","local://<name>","--add","type=video;resource=local://<abs>"]` → returns `draftChanged:true, revision, draftSnapshot` → `draft/writeFile` commits the draft `draft_info.json` (native encrypted persistence: `{accepted:true,cipherType:256,encrypted:true}`). The client then refreshes the session (`destroy/create/load/sync`). When the draft already has segments, a later `add_video` instead imports the media with `draft blueprint resource --import` and uses `draft blueprint selection` to `appendXml` a `<video>` fragment to the end of `<main>` (calling `--add` again would place the clip at t=0 on `<multi>`); optional `materialStartMs`/`durationMs` are supported.
-   - `add_image`: `runLyraCommand "draft blueprint resource --workspace <ws> --import '[{\"path\":\"<abs>\"}]'"` binds an `asset_id` (e.g. `image1`) → `draft blueprint selection --workspace <ws> --ref local://<name> --selection 'draft.select("multi").appendXml(`<image .../>`);'` → `applyBlueprintTarget` → `draft/writeFile` → verify `ref="image1"` in `current_draft.xml`.
+   - `add_image`: `runLyraCommand "draft blueprint resource --workspace <ws> --import '[{\"path\":\"<abs>\"}]'"` binds an `asset_id` (e.g. `image1`) → `draft blueprint selection --workspace <ws> --ref local://<name> --selection 'draft.select("multi").appendXml(`<image .../>`);'` → `applyBlueprintTarget` → `draft/writeFile` → verify `ref="image1"` in `current_draft.xml`. Optional `fadeInMs`/`fadeOutMs` write alpha keyframes.
+   - `add_audio`: import the audio asset, then append an `<audio>` fragment to `multi` with optional `volume`, `<fade in out>`, and volume keyframes → `applyBlueprintTarget` → `draft/writeFile` → verify `ref` on readback.
+   - `set_canvas`: rewrite `<draft>` `width`/`height`, then `applyBlueprintTarget` → `draft/writeFile` → verify canvas size on readback.
    - `add_text`: same selection/apply path with an absolute-layout `<text>` fragment (`layout="absolute" x y scale rotation max_width=-1 max_height=-1`) → `applyBlueprintTarget` → `draft/writeFile` → verify decoded text in readback XML.
+   - When the list has more than 2 operations and the runtime provides `applyBatch`: an empty draft whose first item is `add_video` seeds the main track first; remaining operations are written into one `target_draft.xml` and committed once. `applyBatch` requires an existing main track.
 6. The workflow then calls `NativeBridgeClient.openDraft({projectId, confirmSwitch:true})` so JianYing opens the committed draft, verifies `preview.durationUs > 0`, calls `startExport` and polls until `status:"completed"`.
 7. Verified results (2026-12-21, JianYing 12.0.0 build 13700): a throwaway draft `lyra-ext-poc-1221-220332` with a 2s test-pattern main video + absolute-layout text `EXT-POC-1797861877845` opened with `preview:{durationUs:2000000,width:1280,height:720}` and `activeTaskId:""` (built-in agent idle); export at 480P/MP4/30fps took **4.50s** and produced 630,156 B / 2.000s / 854×480 H.264+AAC; an extracted 1.0s frame shows the test video and yellow text. A live check of the 0.4.0 module on draft `lyra-ext-poc2-1221-221000` appended `FORMAL-EXT-1797862444094` (`contentVerified:true`, `preview.durationUs:2000000`, export `status:"completed"`, total 35.16s including standalone service startup). Artifacts live outside the repo under `jianying-mcp-recon/poc-external-edit/` (`POC-RESULTS.md`, `exports/ext-poc.mp4`, `exports/ext-formal-poc.mp4`).
 
@@ -159,11 +178,13 @@ const task = await runDirectEditTask({ projectId, operations: [{ type: 'add_text
 
 | type | Required | Optional (default) | Notes |
 |---|---|---|---|
+| `set_canvas` | `width`, `height` (integers ≥16) | — | Set draft canvas size, e.g. `1920×1080` or `1080×1920` |
 | `add_video` | `path` existing absolute file | `materialStartMs` (0), `durationMs` (source duration) | Append source video to the main track; later `add_video` clips are appended sequentially to the end of the main track. The optional fields apply to later appended clips (the first clip on an empty draft seeds the main track with the full source); pass `durationMs` explicitly if it cannot be determined from the media and ffprobe is not installed |
-| `add_image` | `path` existing absolute file | `startMs` (0), `durationMs` (3000) | Overlay on `multi` track; use a full-canvas transparent PNG (e.g. 1080×1920) for titles; native readback normalizes it to centered full-frame |
+| `add_audio` | `path` existing absolute file | `startMs` (0), `durationMs` (source duration), `materialStartMs` (0), `volume` (100), `fadeInMs` (0), `fadeOutMs` (0), `keyframes` | Independent audio on the `multi` track. `volume` is 0–1000 (100 = original). `keyframes` is `[{timeMs, volume}]`. Omitted duration uses the source length and is clamped to the remaining material |
+| `add_image` | `path` existing absolute file | `startMs` (0), `durationMs` (3000), `fadeInMs` (0), `fadeOutMs` (0) | Overlay on `multi` track; use a full-canvas transparent PNG (e.g. 1080×1920) for titles; native readback normalizes it to centered full-frame. Fades use alpha keyframes; each fade is capped at half the clip duration |
 | `add_text` | `text` non-empty string | `startMs` (0), `durationMs` (3000), `size` (12), `color` ("#FFFFFF"), `bold` (true), `x` (0), `y` (0.32), `scale` (1), `rotation` (0) | Absolute-layout text avoiding `-100707 static-layout`; native readback normalizes `y=0.32` to `offset_y="16%"`; assert decoded text, not pixels |
 
-Limits: non-empty array, max 50 items; absolute existing file paths; unknown types/fields or invalid numbers fail with `INVALID_OPERATIONS` (MCP maps to `INVALID_ARGUMENTS`). **Keep source media files in place** (current implementation does not relocate assets into the draft folder; see Limitations).
+Limits: non-empty array, max 200 items; absolute existing file paths; unknown types/fields or invalid numbers fail with `INVALID_OPERATIONS` (MCP maps to `INVALID_ARGUMENTS`). **Keep source media files in place** (current implementation does not relocate assets into the draft folder; see Limitations).
 
 ### Directly using `DraftRuntimeClient`
 
@@ -175,7 +196,9 @@ try {
   const opened = await runtime.openDraft({ draftDir: '/Users/.../com.lveditor.draft/<draft>' });
   // opened: {sessionId, draftDir, draftInfoPath, workspaceDir, draftRef, revision, baseRevision, segmentCount, xml, sync}
   await runtime.addVideo({ path: '/abs/main.mp4' });
-  await runtime.addImage({ path: '/abs/title.png', startMs: 0, durationMs: 3000 });
+  await runtime.setCanvasSize({ width: 1080, height: 1920 });
+  await runtime.addAudio({ path: '/abs/bgm.mp3', startMs: 0, volume: 40, fadeInMs: 500, fadeOutMs: 800 });
+  await runtime.addImage({ path: '/abs/title.png', startMs: 0, durationMs: 3000, fadeInMs: 300, fadeOutMs: 300 });
   await runtime.addText({ text: 'Title', durationMs: 3000, size: 12, color: '#FFFFFF', y: 0.32 });
   console.log(runtime.getSessionInfo(), runtime.readXml());
   await runtime.sync();
@@ -256,12 +279,12 @@ Key error codes: `INVALID_OPERATIONS`, `INVALID_EXPORT_OPTIONS`, `INVALID_PROJEC
 | `start()` / `close()` | Start and wait for health `ready:true, editOperationProtocol:1`; close session/gateway/child/socket |
 | `openDraft({draftDir, workspaceDir?})` | Validate folder, initialize workspace template files, `player/create`, `player/load`, `syncBlueprint`; returns session info + XML |
 | `sync()` / `refreshSession()` / `closeSession()` | Re-sync / destroy+reopen / destroy session |
-| `runCommand(args,{expectedRevision?,timeoutMs?})` / `addVideo({path,materialStartMs?,durationMs?})` / `addImage({path,startMs?,durationMs?})` / `addText({text,...})` | Embedded Lyra commands and structured operations (commit + readback verification) |
+| `runCommand(args,{expectedRevision?,timeoutMs?})` / `setCanvasSize({width,height})` / `addVideo({path,materialStartMs?,durationMs?})` / `addAudio({path,startMs?,durationMs?,materialStartMs?,volume?,fadeInMs?,fadeOutMs?,keyframes?})` / `addImage({path,startMs?,durationMs?,fadeInMs?,fadeOutMs?})` / `addText({text,...})` / `applyBatch(ops)` | Embedded Lyra commands and structured operations (commit + readback verification); `applyBatch` commits multiple operations once the main track exists |
 | `readXml()` / `readTargetXml()` / `getSessionInfo()` | `current_draft.xml` / `target_draft.xml` / `{sessionId,draftDir,draftRef,workspaceDir,revision,baseRevision,segmentCount,needsRefresh}` |
-| `initBlueprintWorkspace(dir)`, `buildOverlayImageXml(...)`, `buildAbsoluteTextXml(...)` | Workspace template and XML fragment builders |
+| `initBlueprintWorkspace(dir)`, `buildOverlayImageXml(...)`, `buildAudioXml(...)`, `buildAbsoluteTextXml(...)` | Workspace template and XML fragment builders |
 | `VideoEditorGateway(endpoint,{jobTimeoutMs?,pollMs?,onDebug?})` | Low-level Unix-socket JSONL client: `getHealth()` / `request(domain,operation,params,opts)` / `runEditJob(operation,targetId,params,opts)` / `close()` |
 
-Runtime error codes: `DRAFT_RUNTIME_UNAVAILABLE`, `DRAFT_RUNTIME_ENDPOINT_INVALID`, `DRAFT_RUNTIME_HANDSHAKE_FAILED`, `DRAFT_RUNTIME_HANDSHAKE_TIMEOUT`, `DRAFT_RUNTIME_PROTOCOL_ERROR`, `DRAFT_RUNTIME_DISCONNECTED`, `DRAFT_RUNTIME_TIMEOUT`, `DRAFT_RUNTIME_REQUEST_FAILED`, `DRAFT_RUNTIME_REQUEST_REJECTED`, `DRAFT_RUNTIME_JOB_SUBMIT_FAILED`, `DRAFT_RUNTIME_JOB_FAILED`, `DRAFT_RUNTIME_JOB_RESULT_FAILED`, `DRAFT_RUNTIME_JOB_SUMMARY_FAILED`, `DRAFT_RUNTIME_NOT_READY`, `DRAFT_RUNTIME_UNSUPPORTED`, `DRAFT_SESSION_NOT_OPEN`, `DRAFT_SESSION_UNAVAILABLE`, `DRAFT_DIRECTORY_INVALID`, `DRAFT_NOT_FOUND`, `DRAFT_WORKSPACE_INVALID`, `DRAFT_SYNC_FAILED`, `DRAFT_COMMAND_INVALID`, `DRAFT_COMMAND_FAILED`, `DRAFT_SNAPSHOT_INVALID`, `DRAFT_EDIT_FAILED`, `DRAFT_APPLY_FAILED`, `DRAFT_COMMIT_FAILED`, `DRAFT_RESOURCE_IMPORT_FAILED`, `DRAFT_READBACK_MISMATCH`, `INVALID_OPERATION_PATH`, `INVALID_OPTIONS`.
+Runtime error codes: `DRAFT_RUNTIME_UNAVAILABLE`, `DRAFT_RUNTIME_ENDPOINT_INVALID`, `DRAFT_RUNTIME_HANDSHAKE_FAILED`, `DRAFT_RUNTIME_HANDSHAKE_TIMEOUT`, `DRAFT_RUNTIME_PROTOCOL_ERROR`, `DRAFT_RUNTIME_DISCONNECTED`, `DRAFT_RUNTIME_TIMEOUT`, `DRAFT_RUNTIME_REQUEST_FAILED`, `DRAFT_RUNTIME_REQUEST_REJECTED`, `DRAFT_RUNTIME_JOB_SUBMIT_FAILED`, `DRAFT_RUNTIME_JOB_FAILED`, `DRAFT_RUNTIME_JOB_RESULT_FAILED`, `DRAFT_RUNTIME_JOB_SUMMARY_FAILED`, `DRAFT_RUNTIME_NOT_READY`, `DRAFT_RUNTIME_UNSUPPORTED`, `DRAFT_SESSION_NOT_OPEN`, `DRAFT_SESSION_UNAVAILABLE`, `DRAFT_DIRECTORY_INVALID`, `DRAFT_NOT_FOUND`, `DRAFT_WORKSPACE_INVALID`, `DRAFT_SYNC_FAILED`, `DRAFT_COMMAND_INVALID`, `DRAFT_COMMAND_FAILED`, `DRAFT_SNAPSHOT_INVALID`, `DRAFT_EDIT_FAILED`, `DRAFT_APPLY_FAILED`, `DRAFT_COMMIT_FAILED`, `DRAFT_RESOURCE_IMPORT_FAILED`, `DRAFT_READBACK_MISMATCH`, `DRAFT_BATCH_REQUIRES_SEEDED_MAIN`, `INVALID_OPERATION_PATH`, `INVALID_OPTIONS`.
 
 ### `NativeBridgeClient` (`src/native-bridge.mjs`)
 
@@ -305,9 +328,11 @@ Guardrails: `sync --include-tracks` first, zero-track main seed, `MAIN_TRACK_MIS
 | `jianying_export` | Verify non-empty timeline, then export the currently open draft and poll completion | `projectId`, `directory` | `title`, `resolution`, `format`, `frameRate`, `outputs`, `timeoutMs`, `pollMs` |
 | `jianying_run_create_edit_and_export` | Create → native runtime direct edit/commit → open → verify `durationUs>0` → export and poll | `name`, `operations`, `directory` | `draftId`, `title`, `resolution`, `format`, `frameRate`, `outputs` |
 
-`operations` JSON Schema: `type:"array", minItems:1, maxItems:50`, `items.oneOf` with three object shapes (all `additionalProperties:false`):
+`operations` JSON Schema: `type:"array", minItems:1, maxItems:200`, `items.oneOf` with five object shapes (all `additionalProperties:false`):
+- `{"type":"set_canvas","width":1080,"height":1920}`
 - `{"type":"add_video","path":"/abs/main.mp4","materialStartMs":0,"durationMs":2000}` (`materialStartMs`/`durationMs` optional)
-- `{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000}` (`startMs`/`durationMs` optional)
+- `{"type":"add_audio","path":"/abs/bgm.mp3","startMs":0,"durationMs":8000,"materialStartMs":0,"volume":40,"fadeInMs":500,"fadeOutMs":800,"keyframes":[{"timeMs":0,"volume":20},{"timeMs":2000,"volume":40}]}` (all except `path` optional)
+- `{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000,"fadeInMs":300,"fadeOutMs":300}` (all except `path` optional)
 - `{"type":"add_text","text":"Title","startMs":0,"durationMs":3000,"size":12,"color":"#FFFFFF","bold":true,"x":0,"y":0.32,"scale":1,"rotation":0}` (all except `text` optional)
 
 Results: success `content[0].text` is `{"ok":true,...}` JSON; failure `isError:true` with `{"ok":false,"code":"...","message":"..."}`. Argument validation errors are `INVALID_ARGUMENTS`; runtime/business errors keep their codes (`DRAFT_IS_OPEN_IN_EDITOR`, `EMPTY_TIMELINE`, `DRAFT_COMMAND_FAILED`, `DRAFT_RUNTIME_UNAVAILABLE`, `INVALID_EXPORT_OPTIONS`, ...).
@@ -347,7 +372,7 @@ Runtime prerequisites: macOS + JianYing installed; for editing/export (everythin
 
 1. **Private internal protocol (version-sensitive)**: socket naming, handshake fields and `edit` operation names are verified against JianYing 12.0.0 build 13700 and may change in app updates. The protocol is isolated in `src/draft-runtime.mjs`; mismatches raise `DRAFT_RUNTIME_*` errors and never silently fall back to the built-in Agent.
 2. **Target draft must be closed while editing**: the standalone service writes canonical `draft_info.json` (an open app holds `.locked` and may overwrite). The workflow requires the target to be closed (`DRAFT_IS_OPEN_IN_EDITOR` otherwise), commits first and then opens it with `openDraft({confirmSwitch:true})`, which switches away from whatever draft is currently open. Use the create-new-draft workflow or confirm before switching an existing user draft.
-3. **Media paths**: `add_video`/`add_image` reference absolute source paths directly, do not copy them into the draft folder, and skip the host's `hge` media preparation. Export works while source paths remain valid; moving/deleting sources leaves offline media. Future versions may add asset archiving/import.
+3. **Media paths**: `add_video`/`add_audio`/`add_image` reference absolute source paths directly, do not copy them into the draft folder, and skip the host's `hge` media preparation. Export works while source paths remain valid; moving/deleting sources leaves offline media. Future versions may add asset archiving/import.
 4. **Text normalization**: the absolute-layout template avoids `-100707`, but native readback normalizes to `align-self/justify-self="center"` and `offset_y="16%"` (`y=0.32`). Assert decoded text, not pixels. Full-canvas transparent PNG overlays are the most reliable title/typography route.
 5. **Empty timeline**: `preview.durationUs<=0` is blocked before `start_export` with `EMPTY_TIMELINE` (native empty timeline returns 409 `window_not_ready` / a dialog).
 6. **BlueprintKit shadow storage**: `lyra-cli` writes only `<hub draft>/.agent/w/<ref>/draft_info.json`, invisible to the JianYing UI and unusable for export. Real persistence goes through `DraftRuntimeClient`/`runDirect*`.
