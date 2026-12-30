@@ -29,6 +29,35 @@ function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
 }
 
+function resolveCanonicalDraftInfoPaths(absDraftDir) {
+  const rootDraftInfoPath = join(absDraftDir, 'draft_info.json');
+  const timelinesProjectPath = join(absDraftDir, 'Timelines', 'project.json');
+  let timelineDraftInfoPath = null;
+  let timelineId = null;
+  if (existsSync(timelinesProjectPath)) {
+    try {
+      const proj = JSON.parse(readFileSync(timelinesProjectPath, 'utf8'));
+      const candidateId = (typeof proj?.main_timeline_id === 'string' && proj.main_timeline_id)
+        || (Array.isArray(proj?.timelines) ? proj.timelines.find((t) => t && !t.is_marked_delete && typeof t.id === 'string')?.id : null);
+      if (candidateId) {
+        const candidatePath = join(absDraftDir, 'Timelines', candidateId, 'draft_info.json');
+        if (existsSync(candidatePath)) {
+          timelineDraftInfoPath = candidatePath;
+          timelineId = candidateId;
+        }
+      }
+    } catch {
+      // ignore malformed Timelines/project.json and fall back to root draft_info.json
+    }
+  }
+  return {
+    canonicalDraftInfoPath: timelineDraftInfoPath || rootDraftInfoPath,
+    rootDraftInfoPath,
+    timelineDraftInfoPath,
+    timelineId,
+  };
+}
+
 const REQUIRED_BLUEPRINT_FILES = ['blueprint.json', 'target_draft.xml', 'current_draft.xml', 'resource_map.json', 'id_map.json'];
 
 /** Write the minimal blueprint workspace accepted by native syncBlueprint. */
@@ -570,8 +599,8 @@ export class DraftRuntimeClient {
     let dirStat;
     try { dirStat = statSync(absDraftDir); } catch { throw fail('DRAFT_NOT_FOUND', `Draft directory not found: ${absDraftDir}`); }
     if (!dirStat.isDirectory()) throw fail('DRAFT_NOT_FOUND', `Draft path is not a directory: ${absDraftDir}`);
-    const draftInfoPath = join(absDraftDir, 'draft_info.json');
-    if (!existsSync(draftInfoPath)) throw fail('DRAFT_NOT_FOUND', `draft_info.json not found in ${absDraftDir}`);
+    const { canonicalDraftInfoPath, rootDraftInfoPath, timelineDraftInfoPath, timelineId } = resolveCanonicalDraftInfoPaths(absDraftDir);
+    if (!existsSync(canonicalDraftInfoPath)) throw fail('DRAFT_NOT_FOUND', `draft_info.json not found in ${absDraftDir}`);
     const absWorkspace = workspaceDir ? resolve(workspaceDir) : (this.defaultWorkspaceDir ? resolve(this.defaultWorkspaceDir) : defaultWorkspaceDir(absDraftDir, this.workspaceRoot));
     initBlueprintWorkspace(absWorkspace);
     for (const file of REQUIRED_BLUEPRINT_FILES) {
@@ -587,7 +616,10 @@ export class DraftRuntimeClient {
     const session = {
       sessionId,
       draftDir: absDraftDir,
-      draftInfoPath,
+      draftInfoPath: canonicalDraftInfoPath,
+      rootDraftInfoPath,
+      timelineDraftInfoPath,
+      timelineId,
       workspaceDir: absWorkspace,
       draftRef: `local://${basename(absDraftDir)}`,
       revision: 0,
@@ -598,12 +630,13 @@ export class DraftRuntimeClient {
     };
     this._session = session;
     try {
-      await this._requestOk('player', 'load', { draftPath: draftInfoPath, workspacePath: absDraftDir }, { targetId: sessionId, timeoutMs: 30000 });
+      await this._requestOk('player', 'load', { draftPath: canonicalDraftInfoPath, workspacePath: absDraftDir }, { targetId: sessionId, timeoutMs: 30000 });
       const syncResult = await this._syncInternal();
       return {
         sessionId,
         draftDir: absDraftDir,
-        draftInfoPath,
+        draftInfoPath: canonicalDraftInfoPath,
+        timelineId,
         workspaceDir: absWorkspace,
         draftRef: session.draftRef,
         revision: session.revision,
@@ -765,6 +798,15 @@ export class DraftRuntimeClient {
     const result = await this._requestOk('draft', 'writeFile', { rootPath: session.draftDir, path: session.draftInfoPath, content }, { timeoutMs: 30000 });
     if (typeof result?.accepted !== 'boolean' || result.accepted === false) {
       throw fail('DRAFT_COMMIT_FAILED', 'draft/writeFile did not acknowledge the commit', { result });
+    }
+    // In JianYing 12.1+ multi-timeline drafts, the editor loads from Timelines/<main_timeline_id>/draft_info.json.
+    // Mirror the encrypted payload to root draft_info.json too when they differ so both stay consistent.
+    if (session.timelineDraftInfoPath && session.rootDraftInfoPath && session.rootDraftInfoPath !== session.draftInfoPath) {
+      try {
+        writeFileSync(session.rootDraftInfoPath, readFileSync(session.draftInfoPath));
+      } catch {
+        // best-effort mirror; canonical timeline file is already committed
+      }
     }
     if (Number.isInteger(revision)) session.revision = revision;
     return { bytes: Buffer.byteLength(content), onDiskBytes: statSync(session.draftInfoPath).size, writeResult: result };

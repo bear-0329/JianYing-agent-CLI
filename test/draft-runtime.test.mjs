@@ -518,3 +518,24 @@ test('DraftRuntimeClient applyBatch mixes update_text with add_video/add_image/a
   assert.match(gateway.lastTargetXml, /text="山城"/);
   await client.close();
 });
+
+test('DraftRuntimeClient resolves Timelines/<main_timeline_id>/draft_info.json for JianYing 12.1+ drafts and mirrors to root', async () => {
+  const { draftDir, videoFile, gateway, client } = makeClientFixture();
+  const tid = 'TL-MAIN-1234';
+  const tlDir = join(draftDir, 'Timelines', tid);
+  mkdirSync(tlDir, { recursive: true });
+  writeFileSync(join(draftDir, 'Timelines', 'project.json'), JSON.stringify({ main_timeline_id: tid, timelines: [{ id: tid, is_marked_delete: false }] }));
+  writeFileSync(join(tlDir, 'draft_info.json'), '{"timeline":true}');
+
+  const opened = await client.openDraft({ draftDir });
+  assert.equal(opened.timelineId, tid);
+  assert.equal(opened.draftInfoPath, join(tlDir, 'draft_info.json'));
+  const loadCall = gateway.calls.find((c) => c.operation === 'load');
+  assert.equal(loadCall.params.draftPath, join(tlDir, 'draft_info.json'));
+
+  await client.addVideo({ path: videoFile });
+  const writeCall = gateway.calls.find((c) => c.operation === 'writeFile');
+  assert.equal(writeCall.params.path, join(tlDir, 'draft_info.json'));
+  assert.equal(readFileSync(join(draftDir, 'draft_info.json'), 'utf8'), readFileSync(join(tlDir, 'draft_info.json'), 'utf8'));
+  await client.close();
+});
