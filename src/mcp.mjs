@@ -9,7 +9,12 @@ import { isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BlueprintKitError } from './errors.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
-import { validateOperations, runDirectEditTask, runDirectCreateEditAndExport } from './external-workflow.mjs';
+import {
+  inspectDraft,
+  validateOperations,
+  runDirectEditTask,
+  runDirectCreateEditAndExport,
+} from './external-workflow.mjs';
 
 export const SERVER_NAME = 'jianying-mcp';
 export const SERVER_VERSION = '0.4.0';
@@ -22,9 +27,10 @@ export const EXPORT_OUTPUTS = ['video', 'audio', 'gif', 'subtitle'];
 
 const SERVER_INSTRUCTIONS = [
   'JianYing Agent CLI MCP server (macOS + JianYing Pro 12 running).',
-  'Tools operate on real JianYing drafts: jianying_create_draft, jianying_get_preview_state, jianying_edit_task,',
+  'Tools operate on real JianYing drafts (6 tools): jianying_create_draft, jianying_inspect_draft, jianying_get_preview_state, jianying_edit_task,',
   'jianying_export, jianying_run_create_edit_and_export.',
-  'Editing is done by YOUR agent: jianying_edit_task / jianying_run_create_edit_and_export apply structured operations',
+  'Use jianying_inspect_draft (read-only, no UI switch, no writes) to read segments, segId locators, and canonical stateHash before targeted edits.',
+  'Editing is done by YOUR agent: jianying_edit_task / jianying_run_create_edit_and_export apply 6 structured operation types',
   '(set_canvas, add_video, add_audio, add_image, add_text, update_text) directly through the local native videoeditor-service runtime. They do NOT call',
   'POST /editor/task or the built-in Studio Agent and consume no JianYing agent credits or LLM quota.',
   'Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
@@ -286,6 +292,34 @@ export const TOOL_DEFINITIONS = [
       const draftId = optionalString(args, 'draftId');
       const timeoutMs = optionalInteger(args, 'timeoutMs');
       return client.createDraft({ name, draftId, timeoutMs });
+    },
+  },
+  {
+    name: 'jianying_inspect_draft',
+    description: '只读查询真实剪映草稿的画布、时长、素材引用、片段结构（含 segId/xmlId/起止时间/文案）及当前主草稿内容摘要 stateHash。零写入、不打开或切换剪映 UI，返回凭据可直接用于 jianying_edit_task 的 update_text。 / Read-only inspection of a real JianYing draft: returns canvas, timing, resources, segments (segId/xmlId/timing/text), and canonical stateHash. Performs zero writes and never opens or switches the JianYing UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: PROJECT_ID_SCHEMA,
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['projectId']);
+      const projectId = requireString(args, 'projectId');
+      try {
+        return await inspectDraft({
+          projectId,
+          bridge: client,
+          runtimeFactory: context.runtimeFactory,
+          runtimeOptions: context.runtimeOptions,
+          draftsRoot: context.workflowOptions?.draftsRoot,
+        });
+      } catch (error) {
+        throw mapToolArgumentError(error);
+      }
     },
   },
   {

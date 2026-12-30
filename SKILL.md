@@ -182,12 +182,13 @@ jianying-blueprint-kit status --ref local://my-draft
 ## MCP Server（`jianying-mcp`，stdio JSON-RPC 2.0）
 
 - 入口：`src/mcp.mjs`（package `bin.jianying-mcp`、`exports["./mcp"]`），零第三方依赖；`stdin` 一行一条 JSON-RPC 2.0，`stdout` 只输出合法 JSON-RPC 消息，调试日志仅在 `JIANYING_MCP_DEBUG=1` 时写 `stderr`。
-- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；只暴露 5 个真实草稿工具（**不暴露** BlueprintKit / shadow 工具）：
+- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；只暴露 **6 个真实草稿工具**（**不暴露** BlueprintKit / shadow 工具）：
   1. `jianying_create_draft`（必填 `name`；可选 `draftId`、`timeoutMs`）——新建空草稿，不打开、不调用内置 Agent
-  2. `jianying_get_preview_state`（可选 `projectId`；返回 `preview.durationUs`）
-  3. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true）——**外部 Agent 直接编辑**：目标草稿必须未打开；结构化操作由原生 `videoeditor-service` 运行时落盘，随后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
-  4. `jianying_export`（必填 `projectId`、`directory` 绝对路径；可选 `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs`）——先校验非空时间线，再导出并轮询
-  5. `jianying_run_create_edit_and_export`（必填 `name`、`operations`、`directory`；可选 `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs`）——新建草稿 → 原生运行时直接编辑落盘 → 打开 → 校验 `preview.durationUs>0` → 导出 MP4 并轮询完成；返回 `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`
+  2. `jianying_inspect_draft`（必填 `projectId`）——**只读查询**草稿画布、时长、素材、片段（含 `segId`/`xmlId`/文案）与主草稿内容摘要 `stateHash`；零写入、不切换 UI
+  3. `jianying_get_preview_state`（可选 `projectId`；返回 `preview.durationUs`）
+  4. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true）——**外部 Agent 直接编辑**：目标草稿必须未打开；6 类结构化操作（`set_canvas`/`add_video`/`add_audio`/`add_image`/`add_text`/`update_text`，1–200 项）由原生 `videoeditor-service` 落盘，随后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
+  5. `jianying_export`（必填 `projectId`、`directory` 绝对路径；可选 `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs`）——先校验非空时间线，再导出并轮询
+  6. `jianying_run_create_edit_and_export`（必填 `name`、`operations`、`directory`；可选 `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs`）——新建草稿 → 原生运行时直接编辑落盘 → 打开 → 校验 `preview.durationUs>0` → 导出 MP4 并轮询完成；返回 `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`
 - `operations` schema：`array`（1–50 项），每项为 `oneOf`：`{type:"add_video",path}` / `{type:"add_image",path,startMs?,durationMs?}` / `{type:"add_text",text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}`；所有 `additionalProperties:false`。
 - 成功返回 `content[0].text` 为 `{"ok":true,...}` JSON；参数校验失败或 `BlueprintKitError` 返回 `{"isError":true,"content":[{"type":"text","text":"{\"ok\":false,\"code\":\"...\",\"message\":\"...\"}"}]}`，MCP 进程不崩溃；参数校验错误码 `INVALID_ARGUMENTS`，运行时业务错误保留原码（如 `DRAFT_IS_OPEN_IN_EDITOR`、`EMPTY_TIMELINE`、`DRAFT_COMMAND_FAILED`）。
 - 接入 Cursor / Claude Desktop：`npm install -g .` 后把 `which jianying-mcp` 绝对路径填入 `mcpServers.<name>.command`，`args: []`；或 `command:"/abs/node", args:["/abs/repo/src/mcp.mjs"]`；建议显式 `env.JIANYING_NATIVE_BRIDGE_DISCOVERY`。示例见 `README.md`。

@@ -513,7 +513,12 @@ test('DraftRuntimeClient applyBatch mixes update_text with add_video/add_image/a
   assert.equal(batchCalls.filter((c) => c.operation === 'writeFile').length, 1);
   assert.deepEqual(results.map((r) => r.type), ['update_text', 'add_video', 'add_image', 'add_audio']);
   assert.equal(results[0].contentVerified, true);
-  assert.deepEqual(results[0].commitStats, { applyCount: 1, writeCount: 1 });
+  assert.equal(results[0].commitStats.applyCount, 1);
+  assert.equal(results[0].commitStats.writeCount, 1);
+  assert.equal(results[0].commitStats.applyAttempts, 1);
+  assert.equal(results[0].commitStats.writeAttempts, 1);
+  assert.equal(results[0].commitStats.mirrorAttempts, 0);
+  assert.equal(results[0].commitStats.mirrorStatus, 'not_applicable');
   assert.match(gateway.lastTargetXml, /text="江边"/);
   assert.match(gateway.lastTargetXml, /text="山城"/);
   await client.close();
@@ -538,4 +543,133 @@ test('DraftRuntimeClient resolves Timelines/<main_timeline_id>/draft_info.json f
   assert.equal(writeCall.params.path, join(tlDir, 'draft_info.json'));
   assert.equal(readFileSync(join(draftDir, 'draft_info.json'), 'utf8'), readFileSync(join(tlDir, 'draft_info.json'), 'utf8'));
   await client.close();
+});
+
+test('R1.1-01: manifest is rejected as expectedStateHash, malformed Timelines/project.json throws, and segId readback never falls back to reused xmlId', async () => {
+  const { draftDir, videoFile, gateway, client } = makeClientFixture();
+  await client.openDraft({ draftDir });
+  await client.addVideo({ path: videoFile });
+  await client.addText({ text: '山城', startMs: 500, durationMs: 1000 });
+  const wsDir = client.getSessionInfo().workspaceDir;
+  writeFileSync(join(wsDir, 'selection_index.txt'), 'xmldraft=xmldraft/v1 manifest=52177aaa111122223333444455556666\n');
+
+  const inspected = client.inspect();
+  assert.equal(inspected.state.manifest, '52177aaa111122223333444455556666');
+  assert.equal(inspected.state.verifiable, true);
+  assert.notEqual(inspected.state.stateHash, inspected.state.manifest);
+
+  // Passing manifest as expectedStateHash must be rejected with zero writes
+  const t1 = inspected.segments.find((s) => s.type === 'text');
+  const callsBefore = gateway.calls.length;
+  await assert.rejects(
+    () => client.updateText({ target: { segId: t1.segId }, expectedText: '山城', newText: '江边', expectedStateHash: inspected.state.manifest }),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_STATE_STALE',
+  );
+  assert.equal(gateway.calls.slice(callsBefore).filter((c) => c.operation === 'writeFile').length, 0);
+
+  // Strict segId readback: if original segId disappears and another segment reuses xmlId, reject
+  assert.throws(
+    () => client._verifyUpdatedTextReadback(
+      { segments: [{ segId: 'SEG-OTHER', xmlId: t1.xmlId, text: '江边' }] },
+      { segId: t1.segId, xmlId: t1.xmlId, newText: '江边' },
+    ),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_READBACK_MISMATCH',
+  );
+  await client.close();
+
+  // Malformed Timelines/project.json must throw DRAFT_TIMELINE_INDEX_INVALID (never fall back to root)
+  const badTl = makeClientFixture();
+  mkdirSync(join(badTl.draftDir, 'Timelines'), { recursive: true });
+  writeFileSync(join(badTl.draftDir, 'Timelines', 'project.json'), '{broken json');
+  await assert.rejects(() => badTl.client.openDraft({ draftDir: badTl.draftDir }), (e) => e.code === 'DRAFT_TIMELINE_INDEX_INVALID');
+  await badTl.client.close();
+
+  // Missing main_timeline_id file must throw DRAFT_TIMELINE_INVALID
+  const missingTl = makeClientFixture();
+  mkdirSync(join(missingTl.draftDir, 'Timelines'), { recursive: true });
+  writeFileSync(join(missingTl.draftDir, 'Timelines', 'project.json'), JSON.stringify({ main_timeline_id: 'TL-MISSING', timelines: [] }));
+  await assert.rejects(() => missingTl.client.openDraft({ draftDir: missingTl.draftDir }), (e) => e.code === 'DRAFT_TIMELINE_INVALID');
+  await missingTl.client.close();
+});
+
+test('R1.1-01/05: batch re-checks stateHash before writeFile and reports real commitStats across all failure/mirror/multi-write scenarios', async () => {
+  // 1) Root-only mode (no Timelines): 1/1/0 mirrorStatus=not_applicable
+  const rootFx = makeClientFixture();
+  await rootFx.client.openDraft({ draftDir: rootFx.draftDir });
+  await rootFx.client.addVideo({ path: rootFx.videoFile });
+  await rootFx.client.addText({ text: '山城', startMs: 0, durationMs: 1000 });
+  const rInsp = rootFx.client.inspect();
+  const rText = rInsp.segments.find((s) => s.type === 'text');
+  const rUpd = await rootFx.client.updateText({ target: { segId: rText.segId }, expectedText: '山城', newText: '江边', expectedStateHash: rInsp.state.stateHash });
+  assert.equal(rUpd.commitStats.applyAttempts, 1);
+  assert.equal(rUpd.commitStats.writeAttempts, 1);
+  assert.equal(rUpd.commitStats.mirrorAttempts, 0);
+  assert.equal(rUpd.commitStats.mirrorStatus, 'not_applicable');
+  await rootFx.client.close();
+
+  // 2) Multi-write control: seed addVideo with trim performs 1 apply + 2 writes (proving stats are not hardcoded to 1/1)
+  const trimFx = makeClientFixture();
+  await trimFx.client.openDraft({ draftDir: trimFx.draftDir });
+  const trimmed = await trimFx.client.addVideo({ path: trimFx.videoFile, materialStartMs: 200, durationMs: 1000 });
+  assert.equal(trimmed.commitStats.applyAttempts, 1);
+  assert.equal(trimmed.commitStats.writeAttempts, 2);
+  assert.equal(trimmed.commitStats.writeSucceeded, 2);
+  await trimFx.client.close();
+
+  // 3) Timeline + root mirror failure: canonical committed (1/1/1), mirrorStatus=failed, structured warning surfaced
+  const mirrorFx = makeClientFixture();
+  const tid = 'TL-MIRROR-1';
+  const tlDir = join(mirrorFx.draftDir, 'Timelines', tid);
+  mkdirSync(tlDir, { recursive: true });
+  writeFileSync(join(mirrorFx.draftDir, 'Timelines', 'project.json'), JSON.stringify({ main_timeline_id: tid, timelines: [{ id: tid, is_marked_delete: false }] }));
+  writeFileSync(join(tlDir, 'draft_info.json'), '{}');
+  const mirrorClient = new DraftRuntimeClient({
+    gateway: mirrorFx.gateway,
+    workspaceRoot: join(mirrorFx.root, 'ws-mirror'),
+    pollMs: 1,
+    mirrorWriter: () => { throw new Error('EACCES root draft_info.json read-only'); },
+  });
+  await mirrorClient.openDraft({ draftDir: mirrorFx.draftDir });
+  await mirrorClient.addVideo({ path: mirrorFx.videoFile });
+  await mirrorClient.addText({ text: '山城', startMs: 0, durationMs: 1000 });
+  const mInsp = mirrorClient.inspect();
+  const mText = mInsp.segments.find((s) => s.type === 'text');
+  const mUpd = await mirrorClient.updateText({ target: { segId: mText.segId }, expectedText: '山城', newText: '江边', expectedStateHash: mInsp.state.stateHash });
+  assert.equal(mUpd.commitStats.applyAttempts, 1);
+  assert.equal(mUpd.commitStats.writeAttempts, 1);
+  assert.equal(mUpd.commitStats.writeSucceeded, 1);
+  assert.equal(mUpd.commitStats.mirrorAttempts, 1);
+  assert.equal(mUpd.commitStats.mirrorSucceeded, 0);
+  assert.equal(mUpd.commitStats.mirrorStatus, 'failed');
+  assert.equal(mUpd.commitStats.persisted, true);
+  assert.equal(mUpd.warnings.length, 1);
+  assert.equal(mUpd.warnings[0].code, 'DRAFT_ROOT_MIRROR_FAILED');
+  assert.equal(mUpd.warnings[0].committed, true);
+  await mirrorClient.close();
+
+  // 4) Concurrent external change after applyBlueprintTarget, before draft/writeFile -> blocked with DRAFT_STATE_STALE and 0 writes
+  const raceFx = makeClientFixture();
+  await raceFx.client.openDraft({ draftDir: raceFx.draftDir });
+  await raceFx.client.addVideo({ path: raceFx.videoFile });
+  await raceFx.client.addText({ text: '山城', startMs: 0, durationMs: 1000 });
+  const raceInsp = raceFx.client.inspect();
+  const raceText = raceInsp.segments.find((s) => s.type === 'text');
+  const origRunEditJob = raceFx.gateway.runEditJob.bind(raceFx.gateway);
+  raceFx.gateway.runEditJob = async (op, tid2, params, opts) => {
+    const res = await origRunEditJob(op, tid2, params, opts);
+    if (op === 'applyBlueprintTarget') {
+      // Simulate external write occurring right before writeFile
+      writeFileSync(join(raceFx.draftDir, 'draft_info.json'), '{"external":"changed"}');
+    }
+    return res;
+  };
+  await assert.rejects(
+    () => raceFx.client.updateText({ target: { segId: raceText.segId }, expectedText: '山城', newText: '江边', expectedStateHash: raceInsp.state.stateHash }),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_STATE_STALE' && e.stage === 'before_write',
+  );
+  const lastTrace = raceFx.client.getLastCommitTrace();
+  assert.equal(lastTrace.applyAttempts, 1);
+  assert.equal(lastTrace.writeAttempts, 0);
+  assert.equal(lastTrace.persisted, false);
+  await raceFx.client.close();
 });

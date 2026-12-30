@@ -373,6 +373,44 @@ export async function editDraftDirect({
     }
     const info = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
     const xml = typeof runtime.readXml === 'function' ? runtime.readXml() : null;
+    // Aggregate real commit traces deduplicated by requestId (never sum duplicated stats across batch ops).
+    const seenReqIds = new Set();
+    const commitTraces = [];
+    const warnings = [];
+    const seenWarningKeys = new Set();
+    for (const r of results) {
+      const cs = r?.commitStats;
+      if (cs && typeof cs === 'object') {
+        const key = cs.requestId || `${r.index}`;
+        if (!seenReqIds.has(key)) {
+          seenReqIds.add(key);
+          commitTraces.push(cs);
+        }
+      }
+      if (Array.isArray(r?.warnings)) {
+        for (const w of r.warnings) {
+          const wKey = `${w?.code}:${w?.canonicalDraftInfoPath}:${w?.error}`;
+          if (!seenWarningKeys.has(wKey)) {
+            seenWarningKeys.add(wKey);
+            warnings.push(w);
+          }
+        }
+      }
+    }
+    const commitStats = commitTraces.length ? {
+      requestCount: commitTraces.length,
+      applyAttempts: commitTraces.reduce((s, t) => s + (t.applyAttempts ?? t.applyCount ?? 0), 0),
+      applySucceeded: commitTraces.reduce((s, t) => s + (t.applySucceeded ?? t.applyCount ?? 0), 0),
+      writeAttempts: commitTraces.reduce((s, t) => s + (t.writeAttempts ?? t.writeCount ?? 0), 0),
+      writeSucceeded: commitTraces.reduce((s, t) => s + (t.writeSucceeded ?? t.writeCount ?? 0), 0),
+      mirrorAttempts: commitTraces.reduce((s, t) => s + (t.mirrorAttempts ?? 0), 0),
+      mirrorSucceeded: commitTraces.reduce((s, t) => s + (t.mirrorSucceeded ?? 0), 0),
+      mirrorStatus: commitTraces.some((t) => t.mirrorStatus === 'failed')
+        ? 'failed'
+        : (commitTraces.some((t) => t.mirrorStatus === 'succeeded') ? 'succeeded' : 'not_applicable'),
+      persisted: commitTraces.every((t) => t.persisted === true),
+      traces: commitTraces,
+    } : null;
     return {
       projectId,
       draftDir: dir,
@@ -381,6 +419,8 @@ export async function editDraftDirect({
         revision: info.revision, segmentCount: info.segmentCount,
       } : (session || null),
       operations: results,
+      commitStats,
+      ...(warnings.length ? { warnings } : {}),
       summary: { operationCount: ops.length, counts, revision: info?.revision ?? null, segmentCount: info?.segmentCount ?? null },
       xml,
     };

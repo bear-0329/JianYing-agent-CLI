@@ -137,6 +137,9 @@ export function parseBlueprintDraft({
   resourceMap = [],
   selectionIndex = null,
   draftInfoHash = null,
+  canonicalDraftInfoPath = null,
+  canonicalSource = null,
+  timelineId = null,
   projectId = null,
   draftDir = null,
   sessionRevision = null,
@@ -368,10 +371,12 @@ export function parseBlueprintDraft({
 
   const manifest = extractSelectionManifest(selectionIndex);
   const totalDurationMs = maxEndMs;
+  const normalizedHash = typeof draftInfoHash === 'string' && draftInfoHash.trim() ? draftInfoHash.trim() : null;
 
   return {
     projectId,
     draftDir,
+    timelineId,
     canvas: {
       width,
       height,
@@ -387,9 +392,13 @@ export function parseBlueprintDraft({
     },
     sessionRevision,
     state: {
-      draftInfoHash,
+      draftInfoHash: normalizedHash,
       manifest,
-      stateHash: draftInfoHash || manifest || null,
+      stateHash: normalizedHash,
+      verifiable: Boolean(normalizedHash),
+      stateSource: normalizedHash ? 'canonical_draft_info_sha256' : 'unavailable',
+      canonicalDraftInfoPath,
+      canonicalSource: canonicalSource || (normalizedHash ? 'unknown' : null),
     },
     counts: {
       total: segments.length,

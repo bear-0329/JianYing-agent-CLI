@@ -60,6 +60,10 @@ test('parseBlueprintDraft parses historical poc-blueprint2 XML with 4 segments, 
   assert.equal(parsed.timing.durationMs, 2000);
   assert.equal(parsed.timing.durationUs, 2000000);
   assert.equal(parsed.state.manifest, 'e3ea06ca04adc9c5498659f5f8586f2e9ef688b4d9ea034f1f118b9e0d81adbe');
+  assert.equal(parsed.state.draftInfoHash, null);
+  assert.equal(parsed.state.stateHash, null);
+  assert.equal(parsed.state.verifiable, false);
+  assert.equal(parsed.state.stateSource, 'unavailable');
 
   const texts = parsed.segments.filter((s) => s.type === 'text');
   assert.deepEqual(texts.map((s) => [s.xmlId, s.segId, s.text]), [

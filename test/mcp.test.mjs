@@ -144,18 +144,19 @@ test('ping returns an empty result', async () => {
   assert.deepEqual(res, { jsonrpc: '2.0', id: 'p-1', result: {} });
 });
 
-test('tools/list exposes exactly the five stable real-draft NativeBridge tools with complete schemas', async () => {
+test('tools/list exposes exactly the six stable real-draft tools with complete schemas', async () => {
   const handle = createMcpHandler({ client: new FakeClient() });
   const res = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const names = res.result.tools.map((t) => t.name);
   assert.deepEqual(names, [
     'jianying_create_draft',
+    'jianying_inspect_draft',
     'jianying_get_preview_state',
     'jianying_edit_task',
     'jianying_export',
     'jianying_run_create_edit_and_export',
   ]);
-  assert.equal(MCP_TOOLS.length, 5);
+  assert.equal(MCP_TOOLS.length, 6);
   assert.equal(names.some((n) => /blueprint|add_text|lyra/i.test(n)), false, 'shadow-only blueprint tools must not be exposed');
   const byName = Object.fromEntries(res.result.tools.map((t) => [t.name, t]));
   for (const tool of res.result.tools) {
@@ -167,6 +168,8 @@ test('tools/list exposes exactly the five stable real-draft NativeBridge tools w
     assert.equal(typeof tool.inputSchema.properties, 'object');
   }
   assert.deepEqual(byName.jianying_create_draft.inputSchema.required, ['name']);
+  assert.deepEqual(byName.jianying_inspect_draft.inputSchema.required, ['projectId']);
+  assert.deepEqual(Object.keys(byName.jianying_inspect_draft.inputSchema.properties), ['projectId']);
   assert.equal(byName.jianying_get_preview_state.inputSchema.required, undefined);
   assert.deepEqual(byName.jianying_edit_task.inputSchema.required, ['projectId', 'operations']);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.prompt, undefined);
@@ -484,7 +487,7 @@ test('stdio child process: stdout contains only valid JSON-RPC 2.0 messages and 
   assert.equal(byId['1'].result.serverInfo.name, 'jianying-mcp');
   assert.equal(byId['1'].result.serverInfo.version, '0.4.0');
   assert.deepEqual(byId['2'].result.tools.map((t) => t.name), [
-    'jianying_create_draft', 'jianying_get_preview_state', 'jianying_edit_task', 'jianying_export', 'jianying_run_create_edit_and_export',
+    'jianying_create_draft', 'jianying_inspect_draft', 'jianying_get_preview_state', 'jianying_edit_task', 'jianying_export', 'jianying_run_create_edit_and_export',
   ]);
   assert.deepEqual(byId['3'].result, {});
   assert.equal(byId['null'].error.code, -32700);
@@ -537,4 +540,49 @@ test('tools/call jianying_edit_task validates and forwards update_text to runtim
   assert.equal(body.edit.summary.counts.add_text, 0);
   assert.equal(runtimeCalls[0].target.segId, 'SEG-T2');
   assert.equal(runtimeCalls[0].newText, '江边');
+});
+
+test('tools/call jianying_inspect_draft performs read-only inspection and rejects arbitrary path args', async () => {
+  const fx = makeTempDraftFixture();
+  const client = new FakeClient({}, { draftsRoot: fx.root, projects: [{ project_id: 'proj-1', draft_name: fx.name }] });
+  let closed = false;
+  const runtimeFactory = () => ({
+    async start() {},
+    async inspectDraft({ projectId }) {
+      return {
+        projectId,
+        canvas: { width: 1280, height: 720, source: 'direct' },
+        timing: { unit: 'ms', durationMs: 6000, durationUs: 6000000, reliable: true },
+        state: { stateHash: 'hash-abc', verifiable: true, stateSource: 'canonical_draft_info_sha256' },
+        counts: { total: 1, video: 1, image: 0, audio: 0, text: 0, other: 0 },
+        resources: [],
+        segments: [{ type: 'video', segId: 'SEG-V1', xmlId: 'v1' }],
+      };
+    },
+    async close() { closed = true; },
+  });
+  const handle = createMcpHandler({ client, runtimeFactory, workflowOptions: { draftsRoot: fx.root } });
+
+  const bad = await handle({
+    jsonrpc: '2.0',
+    id: 401,
+    method: 'tools/call',
+    params: { name: 'jianying_inspect_draft', arguments: { projectId: 'proj-1', draftDir: '/etc' } },
+  });
+  assert.equal(bad.result.isError, true);
+  assert.equal(parseText(bad.result).code, 'INVALID_ARGUMENTS');
+
+  const ok = await handle({
+    jsonrpc: '2.0',
+    id: 402,
+    method: 'tools/call',
+    params: { name: 'jianying_inspect_draft', arguments: { projectId: 'proj-1' } },
+  });
+  assert.equal(ok.result.isError, undefined);
+  const body = parseText(ok.result);
+  assert.equal(body.ok, true);
+  assert.equal(body.state.stateHash, 'hash-abc');
+  assert.equal(body.segments[0].segId, 'SEG-V1');
+  assert.equal(closed, true);
+  assert.equal(client.calls.some((c) => c.method === 'openDraft'), false);
 });

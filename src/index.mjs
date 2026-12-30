@@ -17,6 +17,7 @@ export {
   DraftRuntimeClient,
   VideoEditorGateway,
   initBlueprintWorkspace,
+  resolveCanonicalDraftInfoPaths,
   buildOverlayImageXml,
   buildAudioXml,
   buildAbsoluteTextXml,

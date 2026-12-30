@@ -298,13 +298,14 @@ const readback = await kit.readNative('local://my-draft');
 
 `jianying-mcp`（`src/mcp.mjs`，package `bin.jianying-mcp`）零第三方依赖，JSON-RPC 2.0，换行分隔消息；stdout 只输出合法 JSON-RPC；`JIANYING_MCP_DEBUG=1` 时调试日志写 stderr。支持 `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`。
 
-### 工具列表（5 个真实草稿工具）
+### 工具列表（6 个真实草稿工具，支持 6 类编辑操作）
 
 | 工具 | 作用 | 必填参数 | 可选参数 |
 |---|---|---|---|
 | `jianying_create_draft` | 新建空草稿（不打开、不调内置 Agent） | `name` | `draftId`、`timeoutMs` |
+| `jianying_inspect_draft` | **只读查询**草稿画布、时长、素材引用、片段（含 `segId`/`xmlId`/文案）与主草稿内容摘要 `stateHash`；零写入、不打开/切换 UI | `projectId` | — |
 | `jianying_get_preview_state` | 读取当前状态与 `preview.durationUs` | — | `projectId`（要求当前已打开并匹配） |
-| `jianying_edit_task` | **外部 Agent 直接编辑**已有草稿：结构化 `operations` 经原生 `videoeditor-service` 直接落盘；目标必须未打开；随后可选打开并返回 preview | `projectId`、`operations` | `openAfter`（默认 true） |
+| `jianying_edit_task` | **外部 Agent 直接编辑**已有草稿：结构化 `operations`（6 类操作，1–200 项）经原生 `videoeditor-service` 直接落盘；目标必须未打开；随后可选打开并返回 preview | `projectId`、`operations` | `openAfter`（默认 true） |
 | `jianying_export` | 对当前已打开草稿校验非空时间线后导出并轮询完成 | `projectId`、`directory` | `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs` |
 | `jianying_run_create_edit_and_export` | 新建 → 原生运行时直接编辑落盘 → 打开 → 校验 `durationUs>0` → 导出并轮询 | `name`、`operations`、`directory` | `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs` |
 
