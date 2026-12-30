@@ -259,7 +259,20 @@ class FakeRuntimeGateway {
         this.draft.texts.push({ id, text: raw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&') });
         matched = true;
       }
-      if (!matched) return { ok: false, envelope: { err_code: -1, err_msg: 'no pending selection' } };
+      if (!matched) {
+        // Support direct target_draft.xml edits (e.g. seed video trimming, setCanvasSize, applyBatch)
+        const targetXmlPath = join(params.workspaceRef, 'target_draft.xml');
+        if (existsSync(targetXmlPath)) {
+          const targetXml = readFileSync(targetXmlPath, 'utf8');
+          if (/<draft\b/.test(targetXml)) {
+            this.lastTargetXml = targetXml;
+            this.serviceRev++;
+            writeFileSync(join(params.workspaceRef, 'current_draft.xml'), targetXml);
+            return { ok: true, revision: this.serviceRev, envelope: { err_code: 0, err_msg: 'success', result: {} }, draftSnapshot: this._snapshot() };
+          }
+        }
+        return { ok: false, envelope: { err_code: -1, err_msg: 'no pending selection' } };
+      }
       this.pendingSelection = null;
       this.serviceRev++;
       this._writeWs(params.workspaceRef);
@@ -372,4 +385,27 @@ test('DraftRuntimeClient rejects invalid paths/options and wraps native failures
   // unused vars retained for clarity
   assert.ok(videoFile);
   assert.ok(gateway);
+});
+
+test('DraftRuntimeClient trims seed addVideo when materialStartMs or durationMs is specified', async () => {
+  const { draftDir, videoFile, gateway, client } = makeClientFixture();
+  await client.openDraft({ draftDir });
+  const res = await client.addVideo({ path: videoFile, materialStartMs: 500, durationMs: 1200 });
+  assert.equal(res.type, 'add_video');
+  assert.equal(res.materialStartMs, 500);
+  assert.equal(res.durationMs, 1200);
+  assert.match(gateway.lastTargetXml, /material_start="500"/);
+  assert.match(gateway.lastTargetXml, /duration="1200"/);
+  await client.close();
+});
+
+test('DraftRuntimeClient applyBatch rejects out-of-range audio volume', async () => {
+  const { draftDir, videoFile, client } = makeClientFixture();
+  await client.openDraft({ draftDir });
+  await client.addVideo({ path: videoFile });
+  await assert.rejects(
+    () => client.applyBatch([{ type: 'add_audio', path: videoFile, volume: 1500, durationMs: 1000 }]),
+    (e) => e instanceof BlueprintKitError && e.code === 'INVALID_OPTIONS',
+  );
+  await client.close();
 });

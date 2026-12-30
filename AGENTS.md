@@ -43,3 +43,8 @@ jianying-blueprint-kit run-create-export --name "AI成片" \
 操作列表（1–50 项，按顺序执行）：`add_video {path}` 主轨完整视频；`add_image {path,startMs?,durationMs?}` multi 轨透明 PNG/图片叠加（建议整画布透明标题图）；`add_text {text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}` 绝对布局文字。所有路径必须为已存在文件的绝对路径。
 
 所有方法对象入参、结构化返回、错误抛带 `code` 的 `BlueprintKitError`，不依赖终端打印或全局状态。详细方法表、错误码与实测坑见 `SKILL.md`。
+
+## Git 提交规范（硬规则）
+
+- **后续每次修改源码（`src/`、`test/`、配置或文档）后，必须运行 `npm test` 验证通过，并及时执行 `git add` 与 `git commit` 提交到本地仓库**，禁止长期留存未提交的源码改动。
+- 仅在用户明确要求时才执行 `git push`。

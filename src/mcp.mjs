@@ -48,6 +48,17 @@ const OPERATION_SCHEMA = {
   oneOf: [
     {
       type: 'object',
+      description: '显式设置草稿画布尺寸（如横屏 1920x1080 / 竖屏 1080x1920）。 / Set draft canvas width/height explicitly.',
+      properties: {
+        type: { type: 'string', const: 'set_canvas', description: '操作类型：set_canvas。 / Operation type: set_canvas.' },
+        width: s('画布宽度像素（>=16）。 / Canvas width in pixels.', { type: 'integer', minimum: 16 }),
+        height: s('画布高度像素（>=16）。 / Canvas height in pixels.', { type: 'integer', minimum: 16 }),
+      },
+      required: ['type', 'width', 'height'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
       description: '追加视频到主轨（首段自动建主轨，后续段按顺序追加到 <main> 末尾；可选 materialStartMs/durationMs）。 / Append a video to the main track sequentially (optional materialStartMs/durationMs).',
       properties: {
         type: { type: 'string', const: 'add_video', description: '操作类型：add_video。 / Operation type: add_video.' },
@@ -60,12 +71,43 @@ const OPERATION_SCHEMA = {
     },
     {
       type: 'object',
+      description: '添加独立音频轨到 multi 轨（支持淡入淡出与音量关键帧自动避让）。 / Add an independent audio track on multi with optional fades and volume keyframes.',
+      properties: {
+        type: { type: 'string', const: 'add_audio', description: '操作类型：add_audio。 / Operation type: add_audio.' },
+        path: ABS_FILE_SCHEMA,
+        startMs: START_MS_SCHEMA,
+        durationMs: DURATION_MS_SCHEMA,
+        materialStartMs: s('可选：音频素材入点毫秒（默认 0）。 / Optional audio source start offset in ms (default 0).', { type: 'integer', minimum: 0 }),
+        volume: s('可选：音量 0-1000（100 为原声，22 为 22%）。 / Optional volume 0..1000.', { type: 'number', minimum: 0, maximum: 1000 }),
+        fadeInMs: s('可选：淡入毫秒。 / Optional fade-in ms.', { type: 'integer', minimum: 0 }),
+        fadeOutMs: s('可选：淡出毫秒。 / Optional fade-out ms.', { type: 'integer', minimum: 0 }),
+        keyframes: {
+          type: 'array',
+          description: '可选：音量关键帧数组 [{timeMs, volume}]。 / Optional volume keyframes.',
+          items: {
+            type: 'object',
+            properties: {
+              timeMs: { type: 'integer', minimum: 0 },
+              volume: { type: 'number', minimum: 0, maximum: 1000 },
+            },
+            required: ['timeMs', 'volume'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['type', 'path'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
       description: '将图片/透明 PNG 叠加到 multi 轨（透明标题建议使用整画布 PNG，如 1080×1920）。 / Overlay an image or transparent PNG on the multi track (use a full-canvas transparent PNG such as 1080×1920 for titles).',
       properties: {
         type: { type: 'string', const: 'add_image', description: '操作类型：add_image。 / Operation type: add_image.' },
         path: ABS_FILE_SCHEMA,
         startMs: START_MS_SCHEMA,
         durationMs: DURATION_MS_SCHEMA,
+        fadeInMs: s('可选：淡入毫秒（alpha 0→1 关键帧）。 / Optional alpha fade-in ms.', { type: 'integer', minimum: 0 }),
+        fadeOutMs: s('可选：淡出毫秒（alpha 1→0 关键帧）。 / Optional alpha fade-out ms.', { type: 'integer', minimum: 0 }),
       },
       required: ['type', 'path'],
       additionalProperties: false,
@@ -93,10 +135,10 @@ const OPERATION_SCHEMA = {
 };
 const OPERATIONS_SCHEMA = {
   type: 'array',
-  description: '按顺序执行的结构化编辑操作（1–50 项）：add_video 添加主轨视频、add_image 叠加透明 PNG 贴图、add_text 写入绝对布局文字。 / Ordered structured edit operations (1–50 items): add_video (main track video), add_image (transparent PNG overlay), add_text (absolute-layout text).',
+  description: '按顺序执行的结构化编辑操作（1–200 项）：set_canvas 设置画布、add_video 添加主轨视频、add_audio 添加独立音频轨、add_image 叠加透明 PNG 贴图、add_text 写入绝对布局文字。 / Ordered structured edit operations (1–200 items).',
   items: OPERATION_SCHEMA,
   minItems: 1,
-  maxItems: 50,
+  maxItems: 200,
 };
 const EXPORT_COMMON_PROPERTIES = {
   title: s('导出文件名（不含扩展名，≤180 字符，不能含 <>:"/\\|?* 或首尾点/空格）。 / Export title without extension (<=180 chars; no <>:"/\\|?*).', { type: 'string', minLength: 1, maxLength: 180 }),
@@ -161,13 +203,6 @@ function optionalOutputs(args) {
   if (!Array.isArray(value) || value.length === 0 || value.length > EXPORT_OUTPUTS.length || new Set(value).size !== value.length || value.some((v) => !EXPORT_OUTPUTS.includes(v))) {
     throw invalidArguments(`"outputs" must be a non-empty unique subset of: ${EXPORT_OUTPUTS.join(', ')}`);
   }
-  return value;
-}
-
-function optionalStringArray(args, key) {
-  const value = args[key];
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string' || !v.trim())) throw invalidArguments(`"${key}" must be an array of non-empty strings`);
   return value;
 }
 

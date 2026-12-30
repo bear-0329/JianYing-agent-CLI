@@ -108,7 +108,7 @@ test('validateOperations accepts the three structured operations and normalizes 
   assert.equal(ops[2].text, '标题');
   for (const bad of [
     undefined, [], 'x', [null], [{}],
-    [{ type: 'add_audio', path: video }],
+    [{ type: 'add_sticker', path: video }],
     [{ type: 'add_video', path: 'relative.mp4' }],
     [{ type: 'add_video', path: video, extra: 1 }],
     [{ type: 'add_video', path: join(video, 'missing.mp4') }],
@@ -118,6 +118,8 @@ test('validateOperations accepts the three structured operations and normalizes 
     [{ type: 'add_text', text: 'x', bold: 'true' }],
     [{ type: 'add_text', text: 'x', color: '' }],
     [{ type: 'add_text', text: 'x', y: 'top' }],
+    [{ type: 'add_audio', path: video, volume: 1001 }],
+    [{ type: 'add_audio', path: video, volume: -1 }],
     Array.from({ length: MAX_OPERATIONS + 1 }, () => ({ type: 'add_text', text: 'x' })),
   ]) {
     assert.throws(() => validateOperations(bad), (e) => e instanceof BlueprintKitError && e.code === 'INVALID_OPERATIONS', `expected INVALID_OPERATIONS for ${JSON.stringify(bad)?.slice(0, 80)}`);
@@ -308,4 +310,78 @@ test('runDirectCreateEditAndExport validates operations/options before creating 
   await assert.rejects(() => runDirectCreateEditAndExport({ name: 'Bad', draftsRoot: root, operations: [{ type: 'add_text', text: 'x' }], exportOptions: { directory: 'rel' }, bridge, runtimeFactory: factory.runtimeFactory }), (e) => e.code === 'INVALID_EXPORT_OPTIONS');
   assert.equal(bridge.calls.length, 0);
   assert.equal(factory.instances.length, 0);
+});
+
+test('editDraftDirect seeds first add_video even when set_canvas precedes it in batch mode', async () => {
+  const { video, image } = makeAssets();
+  const root = tempDir('jyj-wf-drafts-');
+  const draftDir = makeDraft(root, 'Batch Canvas First Draft');
+  const bridge = new FakeBridge({ openProjectId: 'other-proj' });
+  const calls = [];
+  let segmentCount = 0;
+  const runtimeFactory = () => ({
+    async start() { calls.push('start'); },
+    async openDraft() { calls.push('openDraft'); return { sessionId: 've-batch', revision: 0 }; },
+    getSessionInfo() { return { sessionId: 've-batch', draftRef: 'local://batch', workspaceDir: '/tmp/ws', revision: 2, segmentCount }; },
+    async addVideo(args) { calls.push(['addVideo', args.path]); segmentCount = 1; return { type: 'add_video', path: args.path, revision: 1 }; },
+    async applyBatch(batchOps) {
+      assert.equal(segmentCount > 0, true, 'main track must be seeded before applyBatch');
+      calls.push(['applyBatch', batchOps.map((o) => o.type)]);
+      segmentCount += batchOps.length;
+      return batchOps.map((o) => ({ type: o.type, revision: 2 }));
+    },
+    readXml() { return '<draft width="1920" height="1080"></draft>'; },
+    async close() { calls.push('close'); },
+  });
+
+  const result = await editDraftDirect({
+    projectId: 'p-batch',
+    draftDir,
+    operations: [
+      { type: 'set_canvas', width: 1920, height: 1080 },
+      { type: 'add_video', path: video },
+      { type: 'add_image', path: image, startMs: 0, durationMs: 2000 },
+    ],
+    bridge,
+    runtimeFactory,
+  });
+  assert.deepEqual(result.operations.map((o) => [o.index, o.type]), [
+    [0, 'set_canvas'],
+    [1, 'add_video'],
+    [2, 'add_image'],
+  ]);
+  assert.deepEqual(calls, ['start', 'openDraft', ['addVideo', resolve(video)], ['applyBatch', ['set_canvas', 'add_image']], 'close']);
+});
+
+test('editDraftDirect falls back to sequential mode on empty draft with no add_video', async () => {
+  const { image } = makeAssets();
+  const root = tempDir('jyj-wf-drafts-');
+  const draftDir = makeDraft(root, 'No Video Draft');
+  const bridge = new FakeBridge({ openProjectId: 'other-proj' });
+  const calls = [];
+  const runtimeFactory = () => ({
+    async start() { calls.push('start'); },
+    async openDraft() { calls.push('openDraft'); return { sessionId: 've-seq', revision: 0 }; },
+    getSessionInfo() { return { sessionId: 've-seq', draftRef: 'local://seq', workspaceDir: '/tmp/ws', revision: 3, segmentCount: 0 }; },
+    async setCanvasSize(args) { calls.push('setCanvasSize'); return { type: 'set_canvas', ...args }; },
+    async addImage() { calls.push('addImage'); return { type: 'add_image' }; },
+    async addText() { calls.push('addText'); return { type: 'add_text' }; },
+    async applyBatch() { throw new Error('applyBatch must not be called on unseeded empty draft'); },
+    readXml() { return '<draft></draft>'; },
+    async close() { calls.push('close'); },
+  });
+
+  const result = await editDraftDirect({
+    projectId: 'p-seq',
+    draftDir,
+    operations: [
+      { type: 'set_canvas', width: 1080, height: 1920 },
+      { type: 'add_image', path: image },
+      { type: 'add_text', text: '仅图文' },
+    ],
+    bridge,
+    runtimeFactory,
+  });
+  assert.equal(result.operations.length, 3);
+  assert.deepEqual(calls, ['start', 'openDraft', 'setCanvasSize', 'addImage', 'addText', 'close']);
 });

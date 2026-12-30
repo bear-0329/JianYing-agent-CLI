@@ -172,8 +172,8 @@ test('tools/list exposes exactly the five stable real-draft NativeBridge tools w
   assert.equal(byName.jianying_edit_task.inputSchema.properties.prompt, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.channel, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.type, 'array');
-  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 3);
-  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), ['add_video', 'add_image', 'add_text']);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 5);
+  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), ['set_canvas', 'add_video', 'add_audio', 'add_image', 'add_text']);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.every((o) => o.additionalProperties === false), true);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.openAfter.type, 'boolean');
   assert.deepEqual(byName.jianying_export.inputSchema.required, ['projectId', 'directory']);
@@ -325,7 +325,7 @@ test('argument validation failures return isError:true INVALID_ARGUMENTS without
     ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_text', text: '' }] }, /text/],
     ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_video', path: 'relative.mp4' }] }, /absolute path/],
     ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_video', path: '/abs/definitely-missing-video.mp4' }] }, /does not exist/],
-    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_audio', path: fx.video }] }, /type/],
+    ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_sticker', path: fx.video }] }, /type/],
     ['jianying_edit_task', { projectId: 'p1', operations: [{ type: 'add_text', text: 'x' }], openAfter: 'yes' }, /openAfter/],
     ['jianying_export', { projectId: 'p1', directory: 'relative/out' }, /absolute path/],
     ['jianying_export', { projectId: 'p1', directory: '/abs/out', resolution: '999P' }, /resolution/],

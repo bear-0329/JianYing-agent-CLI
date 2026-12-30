@@ -333,10 +333,18 @@ class VideoEditorService {
     if (child && child.exitCode === null) {
       await new Promise((resolveStop) => {
         let done = false;
-        const finish = () => { if (!done) { done = true; resolveStop(); } };
+        let timer = null;
+        const finish = () => {
+          if (!done) {
+            done = true;
+            if (timer) clearTimeout(timer);
+            resolveStop();
+          }
+        };
         child.once('exit', finish);
         try { child.kill('SIGTERM'); } catch { finish(); }
-        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } finish(); }, 1800);
+        timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } finish(); }, 1800);
+        timer.unref?.();
       });
     }
     try { rmSync(this.endpoint, { force: true }); } catch { /* ignore */ }
@@ -378,8 +386,48 @@ function positiveInt(value, field) {
   return value;
 }
 
-export function buildOverlayImageXml({ id, assetRef, startMs = 0, durationMs = 3000 }) {
-  return `<image id="${escapeXmlAttr(id)}" ref="${escapeXmlAttr(assetRef)}"><time start="${startMs}" duration="${durationMs}" material_start="0"/><transform layout="absolute" x="0" y="0" scale="1" rotation="0"/></image>`;
+export function buildOverlayImageXml({ id, assetRef, startMs = 0, durationMs = 3000, fadeInMs = 0, fadeOutMs = 0 }) {
+  let kfXml = '';
+  const fi = Math.max(0, Math.min(Math.round(fadeInMs), Math.floor(durationMs / 2)));
+  const fo = Math.max(0, Math.min(Math.round(fadeOutMs), Math.floor(durationMs / 2)));
+  if (fi > 0 || fo > 0) {
+    const pts = [];
+    if (fi > 0) {
+      pts.push(`<keyframe time="0" alpha="0"/>`);
+      pts.push(`<keyframe time="${fi}" alpha="1"/>`);
+    } else {
+      pts.push(`<keyframe time="0" alpha="1"/>`);
+    }
+    if (fo > 0) {
+      const foStart = Math.max(fi, durationMs - fo);
+      if (foStart > fi) pts.push(`<keyframe time="${foStart}" alpha="1"/>`);
+      pts.push(`<keyframe time="${durationMs}" alpha="0"/>`);
+    } else {
+      pts.push(`<keyframe time="${durationMs}" alpha="1"/>`);
+    }
+    kfXml = `<keyframes>${pts.join('')}</keyframes>`;
+  }
+  return `<image id="${escapeXmlAttr(id)}" ref="${escapeXmlAttr(assetRef)}"><time start="${startMs}" duration="${durationMs}" material_start="0"/><transform layout="absolute" x="0" y="0" scale="1" rotation="0"/>${kfXml}</image>`;
+}
+
+export function buildAudioXml({
+  id,
+  assetRef,
+  startMs = 0,
+  durationMs = 3000,
+  materialStartMs = 0,
+  volume = 100,
+  fadeInMs = 0,
+  fadeOutMs = 0,
+  keyframes = [],
+}) {
+  const fadeXml = (fadeInMs > 0 || fadeOutMs > 0)
+    ? `<fade in="${fadeInMs}" out="${fadeOutMs}"/>`
+    : '';
+  const kfXml = Array.isArray(keyframes) && keyframes.length > 0
+    ? `<keyframes>${keyframes.map((k) => `<keyframe time="${Math.round(k.timeMs)}" volume="${Math.round(k.volume)}"/>`).join('')}</keyframes>`
+    : '';
+  return `<audio id="${escapeXmlAttr(id)}" ref="${escapeXmlAttr(assetRef)}" volume="${Math.round(volume)}"><time start="${startMs}" duration="${durationMs}" material_start="${materialStartMs}"/>${fadeXml}${kfXml}</audio>`;
 }
 
 export function buildAbsoluteTextXml({ id, text, startMs = 0, durationMs = 3000, size = 12, color = '#FFFFFF', bold = true, x = 0, y = 0.32, scale = 1, rotation = 0 }) {
@@ -691,24 +739,237 @@ export class DraftRuntimeClient {
     return null;
   }
 
-  async _importMediaResource(absPath) {
+  async _importMediaResources(absPaths) {
+    const uniquePaths = [];
+    const seen = new Set();
+    for (const p of absPaths) {
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        uniquePaths.push(p);
+      }
+    }
     const session = await this._ensureWorkspaceFresh();
-    await this._runEmbedded([
-      'draft', 'blueprint', 'resource', '--workspace', session.workspaceDir, '--import', JSON.stringify([{ path: absPath }]),
-    ], { expectedRevision: session.revision });
+    // Chunk imports to avoid overly long argv strings on very large timelines.
+    const CHUNK = 20;
+    for (let i = 0; i < uniquePaths.length; i += CHUNK) {
+      const slice = uniquePaths.slice(i, i + CHUNK).map((p) => ({ path: p }));
+      await this._runEmbedded([
+        'draft', 'blueprint', 'resource', '--workspace', session.workspaceDir, '--import', JSON.stringify(slice),
+      ], { expectedRevision: session.revision });
+    }
     let map;
     try { map = JSON.parse(readFileSync(join(session.workspaceDir, 'resource_map.json'), 'utf8')); } catch (e) {
       throw fail('DRAFT_RESOURCE_IMPORT_FAILED', `cannot read resource_map.json: ${e.message}`);
     }
     if (!Array.isArray(map)) throw fail('DRAFT_RESOURCE_IMPORT_FAILED', 'resource_map.json is not an array');
-    const matches = map.filter((entry) => entry && entry.path === absPath && typeof entry.asset_id === 'string');
-    if (!matches.length) throw fail('DRAFT_RESOURCE_IMPORT_FAILED', `resource import did not bind an asset for ${absPath}`, { resourceMap: map });
-    const entry = matches[matches.length - 1];
-    let durationMs = null;
-    if (Number.isFinite(entry.duration_ms) && entry.duration_ms > 0) durationMs = Math.floor(entry.duration_ms);
-    else if (Number.isFinite(entry.duration_us) && entry.duration_us > 0) durationMs = Math.floor(entry.duration_us / 1000);
-    else if (Number.isFinite(entry.duration) && entry.duration > 0) durationMs = Math.floor(entry.duration > 100000 ? entry.duration / 1000 : entry.duration);
-    return { assetRef: entry.asset_id, durationMs, entry };
+    const byPath = new Map();
+    for (const entry of map) {
+      if (entry && typeof entry.path === 'string' && typeof entry.asset_id === 'string') {
+        let durationMs = null;
+        if (Number.isFinite(entry.duration_ms) && entry.duration_ms > 0) durationMs = Math.floor(entry.duration_ms);
+        else if (Number.isFinite(entry.duration_us) && entry.duration_us > 0) durationMs = Math.floor(entry.duration_us / 1000);
+        else if (Number.isFinite(entry.duration) && entry.duration > 0) durationMs = Math.floor(entry.duration > 100000 ? entry.duration / 1000 : entry.duration);
+        byPath.set(entry.path, { assetRef: entry.asset_id, durationMs, entry });
+      }
+    }
+    for (const p of uniquePaths) {
+      if (!byPath.has(p)) {
+        throw fail('DRAFT_RESOURCE_IMPORT_FAILED', `resource import did not bind an asset for ${p}`, { path: p });
+      }
+    }
+    return byPath;
+  }
+
+  async _importMediaResource(absPath) {
+    const byPath = await this._importMediaResources([absPath]);
+    return byPath.get(absPath);
+  }
+
+  /**
+   * Apply multiple non-empty-draft operations (set_canvas, add_video, add_audio,
+   * add_image, add_text) in a single resource-import + single target_draft.xml
+   * commit (`applyBlueprintTarget`). Dramatically faster than per-op applies.
+   */
+  async applyBatch(ops) {
+    if (!Array.isArray(ops) || ops.length === 0) return [];
+    const session = await this._ensureWorkspaceFresh();
+    if ((session.segmentCount ?? 0) === 0) {
+      throw fail('DRAFT_BATCH_REQUIRES_SEEDED_MAIN', 'applyBatch requires an already-seeded <main> track');
+    }
+
+    const mediaPaths = [];
+    for (const op of ops) {
+      if (op.type === 'add_video' || op.type === 'add_audio' || op.type === 'add_image') {
+        mediaPaths.push(assertExistingAbsoluteFile(op.path, 'path'));
+      }
+    }
+    const resourceByPath = mediaPaths.length ? await this._importMediaResources(mediaPaths) : new Map();
+
+    const targetPath = join(session.workspaceDir, 'target_draft.xml');
+    let xml = '';
+    try { xml = readFileSync(targetPath, 'utf8'); } catch { /* fallback below */ }
+    if (!xml || !/<draft\b/.test(xml)) xml = this.readXml();
+    if (!/<draft\b/.test(xml)) {
+      throw fail('DRAFT_APPLY_FAILED', 'Cannot locate <draft> root element in blueprint XML');
+    }
+
+    const mainFragments = [];
+    const multiFragments = [];
+    const opResults = [];
+    const expectedRefs = [];
+    const expectedTexts = [];
+    let expectedCanvas = null;
+
+    for (const op of ops) {
+      if (op.type === 'set_canvas') {
+        positiveInt(op.width, 'width');
+        positiveInt(op.height, 'height');
+        xml = xml.replace(/<draft\b([^>]*)>/, (_match, attrs) => {
+          let next = attrs;
+          if (/\bwidth="[^"]*"/.test(next)) next = next.replace(/\bwidth="[^"]*"/, `width="${op.width}"`);
+          else next += ` width="${op.width}"`;
+          if (/\bheight="[^"]*"/.test(next)) next = next.replace(/\bheight="[^"]*"/, `height="${op.height}"`);
+          else next += ` height="${op.height}"`;
+          return `<draft${next}>`;
+        });
+        expectedCanvas = { width: op.width, height: op.height };
+        opResults.push({ type: 'set_canvas', width: op.width, height: op.height });
+      } else if (op.type === 'add_video') {
+        const absPath = assertExistingAbsoluteFile(op.path, 'path');
+        const imported = resourceByPath.get(absPath);
+        const startMs = op.materialStartMs ?? 0;
+        const resolvedDurationMs = op.durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
+        if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
+          throw fail('DRAFT_EDIT_FAILED', `cannot determine video durationMs for ${absPath}`);
+        }
+        const id = `ext-video-${randomUUID().slice(0, 8)}`;
+        mainFragments.push(`<video id="${id}" ref="${escapeXmlAttr(imported.assetRef)}"><time material_start="${startMs}" duration="${resolvedDurationMs}" speed="1"/></video>`);
+        expectedRefs.push({ tag: 'video', ref: imported.assetRef });
+        opResults.push({ type: 'add_video', path: absPath, assetRef: imported.assetRef, materialStartMs: startMs, durationMs: resolvedDurationMs });
+      } else if (op.type === 'add_audio') {
+        const absPath = assertExistingAbsoluteFile(op.path, 'path');
+        const startMs = op.startMs ?? 0;
+        const materialStartMs = op.materialStartMs ?? 0;
+        const volume = op.volume ?? 100;
+        const fadeInMs = op.fadeInMs ?? 0;
+        const fadeOutMs = op.fadeOutMs ?? 0;
+        nonNegativeInt(startMs, 'startMs');
+        nonNegativeInt(materialStartMs, 'materialStartMs');
+        finiteNumber(volume, 'volume');
+        if (volume < 0 || volume > 1000) throw fail('INVALID_OPTIONS', '"volume" must be between 0 and 1000');
+        nonNegativeInt(fadeInMs, 'fadeInMs');
+        nonNegativeInt(fadeOutMs, 'fadeOutMs');
+        if (op.durationMs !== undefined) positiveInt(op.durationMs, 'durationMs');
+        const keyframes = Array.isArray(op.keyframes) ? op.keyframes.map((k, idx) => {
+          if (!k || typeof k !== 'object') throw fail('INVALID_OPTIONS', `keyframes[${idx}] must be an object`);
+          nonNegativeInt(k.timeMs, `keyframes[${idx}].timeMs`);
+          finiteNumber(k.volume, `keyframes[${idx}].volume`);
+          if (k.volume < 0 || k.volume > 1000) throw fail('INVALID_OPTIONS', `keyframes[${idx}].volume must be between 0 and 1000`);
+          return { timeMs: Math.round(k.timeMs), volume: Math.round(k.volume) };
+        }) : [];
+        const imported = resourceByPath.get(absPath);
+        const resolvedDurationMs = op.durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
+        if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
+          throw fail('DRAFT_EDIT_FAILED', `cannot determine audio durationMs for ${absPath}`);
+        }
+        const clampedDurationMs = imported.durationMs ? Math.min(resolvedDurationMs, Math.max(1, imported.durationMs - materialStartMs)) : resolvedDurationMs;
+        const id = `ext-audio-${randomUUID().slice(0, 8)}`;
+        multiFragments.push(buildAudioXml({
+          id,
+          assetRef: imported.assetRef,
+          startMs,
+          durationMs: clampedDurationMs,
+          materialStartMs,
+          volume,
+          fadeInMs,
+          fadeOutMs,
+          keyframes,
+        }));
+        expectedRefs.push({ tag: 'audio', ref: imported.assetRef });
+        opResults.push({ type: 'add_audio', path: absPath, assetRef: imported.assetRef, startMs, durationMs: clampedDurationMs, volume: Math.round(volume), keyframeCount: keyframes.length });
+      } else if (op.type === 'add_image') {
+        const absPath = assertExistingAbsoluteFile(op.path, 'path');
+        const startMs = op.startMs ?? 0;
+        const durationMs = op.durationMs ?? 3000;
+        const fadeInMs = op.fadeInMs ?? 0;
+        const fadeOutMs = op.fadeOutMs ?? 0;
+        const imported = resourceByPath.get(absPath);
+        const id = `ext-image-${randomUUID().slice(0, 8)}`;
+        multiFragments.push(buildOverlayImageXml({ id, assetRef: imported.assetRef, startMs, durationMs, fadeInMs, fadeOutMs }));
+        expectedRefs.push({ tag: 'image', ref: imported.assetRef });
+        opResults.push({ type: 'add_image', path: absPath, assetRef: imported.assetRef, startMs, durationMs, fadeInMs, fadeOutMs });
+      } else if (op.type === 'add_text') {
+        const id = `ext-text-${randomUUID().slice(0, 8)}`;
+        multiFragments.push(buildAbsoluteTextXml({
+          id,
+          text: op.text,
+          startMs: op.startMs ?? 0,
+          durationMs: op.durationMs ?? 3000,
+          size: op.size ?? 12,
+          color: op.color ?? '#FFFFFF',
+          bold: op.bold ?? true,
+          x: op.x ?? 0,
+          y: op.y ?? 0.32,
+          scale: op.scale ?? 1,
+          rotation: op.rotation ?? 0,
+        }));
+        expectedTexts.push(op.text);
+        opResults.push({ type: 'add_text', text: op.text });
+      }
+    }
+
+    if (mainFragments.length > 0) {
+      if (/<\/main>/.test(xml)) {
+        xml = xml.replace(/<\/main>/, `${mainFragments.join('')}</main>`);
+      } else if (/<main\s*\/>/.test(xml)) {
+        xml = xml.replace(/<main\s*\/>/, `<main>${mainFragments.join('')}</main>`);
+      } else {
+        throw fail('DRAFT_APPLY_FAILED', 'Cannot locate </main> element in blueprint XML');
+      }
+    }
+    if (multiFragments.length > 0) {
+      if (/<\/multi>/.test(xml)) {
+        xml = xml.replace(/<\/multi>/, `${multiFragments.join('')}</multi>`);
+      } else if (/<multi\s*\/>/.test(xml)) {
+        xml = xml.replace(/<multi\s*\/>/, `<multi>${multiFragments.join('')}</multi>`);
+      } else {
+        xml = xml.replace(/<\/draft>/, `<multi>${multiFragments.join('')}</multi></draft>`);
+      }
+    }
+
+    writeFileSync(targetPath, xml, 'utf8');
+    const applied = await this._applyStagedEdit();
+    const readback = this.readXml();
+
+    if (expectedCanvas) {
+      const m = readback.match(/<draft\b([^>]*)>/);
+      const attrs = m ? m[1] : '';
+      const gotW = Number((attrs.match(/\bwidth="(\d+)"/) || [])[1]);
+      const gotH = Number((attrs.match(/\bheight="(\d+)"/) || [])[1]);
+      if (gotW !== expectedCanvas.width || gotH !== expectedCanvas.height) {
+        throw fail('DRAFT_READBACK_MISMATCH', `Expected canvas ${expectedCanvas.width}x${expectedCanvas.height} after batch apply, got ${gotW}x${gotH}`);
+      }
+    }
+    for (const item of expectedRefs) {
+      const re = new RegExp(`<${item.tag}\\b[^>]*\\bref="${item.ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`);
+      if (!re.test(readback)) {
+        throw fail('DRAFT_READBACK_MISMATCH', `Batch apply missing <${item.tag} ref="${item.ref}"> in readback XML`);
+      }
+    }
+    const decoded = decodeXmlEntities(readback);
+    for (const text of expectedTexts) {
+      if (!decoded.includes(text)) {
+        throw fail('DRAFT_READBACK_MISMATCH', `Batch apply missing text "${text}" in readback XML`);
+      }
+    }
+
+    return opResults.map((r) => ({
+      ...r,
+      revision: session.revision,
+      refVerified: true,
+      committedBytes: applied.committed.bytes,
+      onDiskBytes: applied.committed.onDiskBytes,
+    }));
   }
 
   async addVideo({ path, materialStartMs, durationMs } = {}) {
@@ -732,6 +993,44 @@ export class DraftRuntimeClient {
       current.revision = revision;
       current.segmentCount = this._snapshotSegmentCount(result.draftSnapshot) ?? ((current.segmentCount ?? 0) + 1);
       current.needsRefresh = true;
+
+      // If caller requested trimming on the seed video, apply it via blueprint target XML
+      // because `draft edit --add` always inserts the full source clip.
+      if (materialStartMs !== undefined || durationMs !== undefined) {
+        const refreshed = await this._ensureWorkspaceFresh();
+        const targetPath = join(refreshed.workspaceDir, 'target_draft.xml');
+        let xml = '';
+        try { xml = readFileSync(targetPath, 'utf8'); } catch { /* fallback */ }
+        if (!xml || !/<main\b/.test(xml)) xml = this.readXml();
+        const mainMatch = xml.match(/<main\b[^>]*>[\s\S]*?<\/main>/);
+        if (!mainMatch) throw fail('DRAFT_APPLY_FAILED', 'Cannot locate <main> element after seeding first video');
+        const mainXml = mainMatch[0];
+        const videoTimeRe = /(<video\b[^>]*>[\s\S]*?<time\b)([^>]*?)(\/?>)/;
+        if (!videoTimeRe.test(mainXml)) throw fail('DRAFT_APPLY_FAILED', 'Cannot locate seeded <video><time .../> element to trim');
+        const nextMain = mainXml.replace(videoTimeRe, (_m, open, attrs, close) => {
+          let nextAttrs = attrs;
+          if (materialStartMs !== undefined) {
+            if (/\bmaterial_start="[^"]*"/.test(nextAttrs)) nextAttrs = nextAttrs.replace(/\bmaterial_start="[^"]*"/, `material_start="${materialStartMs}"`);
+            else nextAttrs += ` material_start="${materialStartMs}"`;
+          }
+          if (durationMs !== undefined) {
+            if (/\bduration="[^"]*"/.test(nextAttrs)) nextAttrs = nextAttrs.replace(/\bduration="[^"]*"/, `duration="${durationMs}"`);
+            else nextAttrs += ` duration="${durationMs}"`;
+          }
+          return `${open}${nextAttrs}${close}`;
+        });
+        writeFileSync(targetPath, xml.replace(mainXml, nextMain), 'utf8');
+        const applied = await this._applyStagedEdit();
+        return {
+          type: 'add_video', path: absPath,
+          ...(materialStartMs !== undefined ? { materialStartMs } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          revision: refreshed.revision,
+          segmentIds: result.envelope?.result?.segment_ids ?? [],
+          committedBytes: applied.committed.bytes, onDiskBytes: applied.committed.onDiskBytes,
+        };
+      }
+
       return {
         type: 'add_video', path: absPath, revision, segmentIds: result.envelope?.result?.segment_ids ?? [],
         committedBytes: committed.bytes, onDiskBytes: committed.onDiskBytes,
@@ -783,14 +1082,132 @@ export class DraftRuntimeClient {
     return result;
   }
 
-  async addImage({ path, startMs = 0, durationMs = 3000 } = {}) {
+  async setCanvasSize({ width, height } = {}) {
+    positiveInt(width, 'width');
+    positiveInt(height, 'height');
+    const session = await this._ensureWorkspaceFresh();
+    const targetPath = join(session.workspaceDir, 'target_draft.xml');
+    let xml;
+    try {
+      xml = readFileSync(targetPath, 'utf8');
+    } catch {
+      xml = this.readXml();
+    }
+    if (!xml || !/<draft\b/.test(xml)) {
+      xml = this.readXml();
+    }
+    if (!/<draft\b/.test(xml)) {
+      throw fail('DRAFT_APPLY_FAILED', 'Cannot locate <draft> root element in blueprint XML');
+    }
+    const updated = xml.replace(/<draft\b([^>]*)>/, (_match, attrs) => {
+      let next = attrs;
+      if (/\bwidth="[^"]*"/.test(next)) next = next.replace(/\bwidth="[^"]*"/, `width="${width}"`);
+      else next += ` width="${width}"`;
+      if (/\bheight="[^"]*"/.test(next)) next = next.replace(/\bheight="[^"]*"/, `height="${height}"`);
+      else next += ` height="${height}"`;
+      return `<draft${next}>`;
+    });
+    writeFileSync(targetPath, updated, 'utf8');
+    const applied = await this._applyStagedEdit();
+    const readback = this.readXml();
+    const m = readback.match(/<draft\b([^>]*)>/);
+    const attrs = m ? m[1] : '';
+    const gotW = Number((attrs.match(/\bwidth="(\d+)"/) || [])[1]);
+    const gotH = Number((attrs.match(/\bheight="(\d+)"/) || [])[1]);
+    if (gotW !== width || gotH !== height) {
+      throw fail('DRAFT_READBACK_MISMATCH', `Expected canvas ${width}x${height} after apply, got ${gotW}x${gotH}`, { readback });
+    }
+    return {
+      type: 'set_canvas',
+      width: gotW,
+      height: gotH,
+      revision: session.revision,
+      committedBytes: applied.committed.bytes,
+      onDiskBytes: applied.committed.onDiskBytes,
+    };
+  }
+
+  async addAudio({
+    path,
+    startMs = 0,
+    durationMs,
+    materialStartMs = 0,
+    volume = 100,
+    fadeInMs = 0,
+    fadeOutMs = 0,
+    keyframes = [],
+  } = {}) {
+    const absPath = assertExistingAbsoluteFile(path, 'path');
+    nonNegativeInt(startMs, 'startMs');
+    nonNegativeInt(materialStartMs, 'materialStartMs');
+    finiteNumber(volume, 'volume');
+    if (volume < 0 || volume > 1000) throw fail('INVALID_OPTIONS', '"volume" must be between 0 and 1000');
+    nonNegativeInt(fadeInMs, 'fadeInMs');
+    nonNegativeInt(fadeOutMs, 'fadeOutMs');
+    if (durationMs !== undefined) positiveInt(durationMs, 'durationMs');
+    if (!Array.isArray(keyframes)) throw fail('INVALID_OPTIONS', '"keyframes" must be an array');
+    const normalizedKfs = keyframes.map((k, idx) => {
+      if (!k || typeof k !== 'object') throw fail('INVALID_OPTIONS', `keyframes[${idx}] must be an object`);
+      nonNegativeInt(k.timeMs, `keyframes[${idx}].timeMs`);
+      finiteNumber(k.volume, `keyframes[${idx}].volume`);
+      if (k.volume < 0 || k.volume > 1000) throw fail('INVALID_OPTIONS', `keyframes[${idx}].volume must be between 0 and 1000`);
+      return { timeMs: Math.round(k.timeMs), volume: Math.round(k.volume) };
+    });
+
+    const session = await this._ensureWorkspaceFresh();
+    const imported = await this._importMediaResource(absPath);
+    const resolvedDurationMs = durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
+    if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
+      throw fail('DRAFT_EDIT_FAILED', `cannot determine audio durationMs for ${absPath}; pass durationMs explicitly or install ffprobe`);
+    }
+    const clampedDurationMs = imported.durationMs ? Math.min(resolvedDurationMs, Math.max(1, imported.durationMs - materialStartMs)) : resolvedDurationMs;
+    const id = `ext-audio-${randomUUID().slice(0, 8)}`;
+    const fragment = buildAudioXml({
+      id,
+      assetRef: imported.assetRef,
+      startMs,
+      durationMs: clampedDurationMs,
+      materialStartMs,
+      volume,
+      fadeInMs,
+      fadeOutMs,
+      keyframes: normalizedKfs,
+    });
+    await this._stageSelection(`draft.select("multi").appendXml(\`${fragment}\`);`);
+    const applied = await this._applyStagedEdit();
+    const xml = this.readXml();
+    const refVerified = new RegExp(`<audio\\b[^>]*\\bref="${imported.assetRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(xml);
+    if (!refVerified) {
+      throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but audio ref ${imported.assetRef} is missing from readback XML`, { xml, assetRef: imported.assetRef });
+    }
+    return {
+      type: 'add_audio',
+      path: absPath,
+      assetRef: imported.assetRef,
+      startMs,
+      durationMs: clampedDurationMs,
+      materialStartMs,
+      volume: Math.round(volume),
+      fadeInMs,
+      fadeOutMs,
+      keyframeCount: normalizedKfs.length,
+      revision: session.revision,
+      refVerified,
+      committedBytes: applied.committed.bytes,
+      onDiskBytes: applied.committed.onDiskBytes,
+    };
+  }
+
+  async addImage({ path, startMs = 0, durationMs = 3000, fadeInMs = 0, fadeOutMs = 0 } = {}) {
     const absPath = assertExistingAbsoluteFile(path, 'path');
     nonNegativeInt(startMs, 'startMs');
     positiveInt(durationMs, 'durationMs');
+    nonNegativeInt(fadeInMs, 'fadeInMs');
+    nonNegativeInt(fadeOutMs, 'fadeOutMs');
     const session = await this._ensureWorkspaceFresh();
     const assetRef = await this._importImageAsset(absPath);
     const id = `ext-image-${randomUUID().slice(0, 8)}`;
-    const fragment = buildOverlayImageXml({ id, assetRef, startMs, durationMs });
+    const fragment = buildOverlayImageXml({ id, assetRef, startMs, durationMs, fadeInMs, fadeOutMs });
     await this._stageSelection(`draft.select("multi").appendXml(\`${fragment}\`);`);
     const applied = await this._applyStagedEdit();
     const xml = this.readXml();
@@ -799,7 +1216,7 @@ export class DraftRuntimeClient {
       throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but image ref ${assetRef} is missing from readback XML`, { xml, assetRef });
     }
     return {
-      type: 'add_image', path: absPath, assetRef, startMs, durationMs,
+      type: 'add_image', path: absPath, assetRef, startMs, durationMs, fadeInMs, fadeOutMs,
       revision: session.revision, refVerified, envelope: applied.result.envelope,
     };
   }
