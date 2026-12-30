@@ -13,6 +13,7 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 import { BlueprintKitError } from './errors.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
 import { DraftRuntimeClient } from './draft-runtime.mjs';
+import { resolvePlainTextTarget } from './draft-xml.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
 export const MAX_OPERATIONS = 200;
@@ -289,13 +290,38 @@ export async function editDraftDirect({
     const counts = { add_video: 0, add_image: 0, add_text: 0 };
     let startIndex = 0;
 
-    // Fast path for real DraftRuntimeClient: seed <main> with the first add_video
-    // if the draft is currently empty, then apply all remaining operations in ONE
-    // batched blueprint commit (1 x 30s apply instead of N x 30s).
-    // If the draft is empty and has no add_video at all, fall back to sequential execution.
-    if (typeof runtime.applyBatch === 'function' && ops.length > 2) {
-      const currentInfo = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
-      const isEmptyDraft = (currentInfo?.segmentCount ?? 0) === 0;
+    // Unified pre-flight check before ANY write operation so stale state hashes
+    // or invalid/missing update_text targets reject with ZERO writes (even on
+    // empty drafts with add_video or 2-op sequential requests).
+    const updateOps = ops.filter((o) => o.type === 'update_text');
+    if (updateOps.length > 0 && typeof runtime.inspect === 'function') {
+      const initialParsed = runtime.inspect({ projectId });
+      for (const upd of updateOps) {
+        if (upd.expectedStateHash !== undefined) {
+          if (!initialParsed.state?.verifiable || !initialParsed.state?.stateHash) {
+            throw fail('DRAFT_STATE_UNVERIFIABLE', 'Cannot verify expectedStateHash because canonical draft_info.json hash is unavailable', { stage: 'preflight' });
+          }
+          if (upd.expectedStateHash !== initialParsed.state.stateHash) {
+            throw fail('DRAFT_STATE_STALE', `Draft state changed since last read (expected ${upd.expectedStateHash}, actual draftInfoHash=${initialParsed.state.stateHash})`, {
+              stage: 'preflight',
+              expectedStateHash: upd.expectedStateHash,
+              actualDraftInfoHash: initialParsed.state.stateHash,
+            });
+          }
+        }
+        resolvePlainTextTarget(initialParsed, { target: upd.target, expectedText: upd.expectedText });
+      }
+    }
+
+    // Unified batch path for DraftRuntimeClient:
+    // - Non-empty draft with >= 2 ops: single atomic-style applyBatch (unified precheck + 1 apply + 1 write,
+    //   also preventing a 2-op [add_image, update_text(H2)] request from tripping on its own first write).
+    // - Empty draft with > 2 ops (or >= 2 ops when seeding first video): seed <main> with first add_video
+    //   after pre-flight validation, then batch all remaining ops.
+    const currentInfo = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
+    const isEmptyDraft = (currentInfo?.segmentCount ?? 0) === 0;
+    const shouldBatch = typeof runtime.applyBatch === 'function' && ((!isEmptyDraft && ops.length >= 2) || (isEmptyDraft && ops.length > 2));
+    if (shouldBatch) {
       const firstVideoIdx = isEmptyDraft ? ops.findIndex((o) => o.type === 'add_video') : -1;
       if (!isEmptyDraft || firstVideoIdx >= 0) {
         const orderedResults = new Array(ops.length);

@@ -673,3 +673,197 @@ test('R1.1-01/05: batch re-checks stateHash before writeFile and reports real co
   assert.equal(lastTrace.persisted, false);
   await raceFx.client.close();
 });
+
+test('R1.1b-A: openDraft and inspect reject external edits between load->sync, sync->inspect, and timeline switches', async () => {
+  // 1) External modification between player/load and syncBlueprint
+  const fx1 = makeClientFixture();
+  const origReq1 = fx1.gateway.request.bind(fx1.gateway);
+  fx1.gateway.request = async (d, o, p, opts) => {
+    const res = await origReq1(d, o, p, opts);
+    if (d === 'player' && o === 'load') {
+      writeFileSync(join(fx1.draftDir, 'draft_info.json'), '{"changed":"between_load_and_sync"}');
+    }
+    return res;
+  };
+  await assert.rejects(
+    () => fx1.client.openDraft({ draftDir: fx1.draftDir }),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_STATE_STALE' && e.stage === 'load_to_sync',
+  );
+  await fx1.client.close();
+
+  // 2) External modification between syncBlueprint and inspect() must NOT pair stale XML with new hash
+  const fx2 = makeClientFixture();
+  await fx2.client.openDraft({ draftDir: fx2.draftDir });
+  writeFileSync(join(fx2.draftDir, 'draft_info.json'), '{"changed":"after_sync_before_inspect"}');
+  assert.throws(
+    () => fx2.client.inspect(),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_STATE_STALE' && e.stage === 'sync_to_inspect',
+  );
+  await fx2.client.close();
+
+  // 3) Main timeline switched after openDraft must reject in inspect()
+  const fx3 = makeClientFixture();
+  const tl1 = 'TL-1';
+  const tl2 = 'TL-2';
+  mkdirSync(join(fx3.draftDir, 'Timelines', tl1), { recursive: true });
+  mkdirSync(join(fx3.draftDir, 'Timelines', tl2), { recursive: true });
+  writeFileSync(join(fx3.draftDir, 'Timelines', tl1, 'draft_info.json'), '{"tl":1}');
+  writeFileSync(join(fx3.draftDir, 'Timelines', tl2, 'draft_info.json'), '{"tl":2}');
+  writeFileSync(join(fx3.draftDir, 'Timelines', 'project.json'), JSON.stringify({ main_timeline_id: tl1, timelines: [{ id: tl1, is_marked_delete: false }, { id: tl2, is_marked_delete: false }] }));
+  await fx3.client.openDraft({ draftDir: fx3.draftDir });
+  writeFileSync(join(fx3.draftDir, 'Timelines', 'project.json'), JSON.stringify({ main_timeline_id: tl2, timelines: [{ id: tl1, is_marked_delete: false }, { id: tl2, is_marked_delete: false }] }));
+  assert.throws(
+    () => fx3.client.inspect(),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_STATE_STALE',
+  );
+  await fx3.client.close();
+
+  // 4) Batch precheck passes, external edit occurs during resource import (before apply) -> 0 apply, 0 write
+  const fx4 = makeClientFixture();
+  await fx4.client.openDraft({ draftDir: fx4.draftDir });
+  await fx4.client.addVideo({ path: fx4.videoFile });
+  await fx4.client.addText({ text: '山城', startMs: 0, durationMs: 1000 });
+  const insp4 = fx4.client.inspect();
+  const t4 = insp4.segments.find((s) => s.type === 'text');
+  const origJob4 = fx4.gateway.runEditJob.bind(fx4.gateway);
+  fx4.gateway.runEditJob = async (op, tid, params, opts) => {
+    const res = await origJob4(op, tid, params, opts);
+    if (op === 'runLyraCommand' && Array.isArray(params?.args) && params.args[2] === 'resource') {
+      writeFileSync(join(fx4.draftDir, 'draft_info.json'), '{"changed":"during_import"}');
+    }
+    return res;
+  };
+  const callsBefore4 = fx4.gateway.calls.length;
+  await assert.rejects(
+    () => fx4.client.applyBatch([
+      { type: 'update_text', target: { segId: t4.segId }, expectedText: '山城', newText: '江边', expectedStateHash: insp4.state.stateHash },
+      { type: 'add_image', path: fx4.imageFile, startMs: 0, durationMs: 1000 },
+    ]),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_STATE_STALE' && e.stage === 'after_import',
+  );
+  const batchCalls4 = fx4.gateway.calls.slice(callsBefore4);
+  assert.equal(batchCalls4.filter((c) => c.operation === 'applyBlueprintTarget').length, 0);
+  assert.equal(batchCalls4.filter((c) => c.operation === 'writeFile').length, 0);
+  const trace4 = fx4.client.getLastCommitTrace();
+  assert.equal(trace4.applyAttempts, 0);
+  assert.equal(trace4.writeAttempts, 0);
+  assert.equal(trace4.persisted, false);
+  await fx4.client.close();
+});
+
+test('R1.1b-C: all single-op save paths emit real commitStats/mirror warnings and distinguish write rejection vs response timeout', async () => {
+  // 1) All single-op save paths (non-empty addVideo, setCanvasSize, addAudio, addImage, addText) surface commitStats + mirror warnings
+  const fx = makeClientFixture();
+  const tid = 'TL-ALL-OPS';
+  const tlDir = join(fx.draftDir, 'Timelines', tid);
+  mkdirSync(tlDir, { recursive: true });
+  writeFileSync(join(fx.draftDir, 'Timelines', 'project.json'), JSON.stringify({ main_timeline_id: tid, timelines: [{ id: tid, is_marked_delete: false }] }));
+  writeFileSync(join(tlDir, 'draft_info.json'), '{}');
+  const audioFile = join(fx.root, 'a1.wav');
+  writeFileSync(audioFile, 'fake-wav');
+  let failMirror = false;
+  const origWriteWs = fx.gateway._writeWs.bind(fx.gateway);
+  fx.gateway._xml = function () {
+    const videos = this.draft.videos.map((v, i) => `    <video id="v${i + 1}" ref="video${i + 1}"><time material_start="0" duration="2000" speed="1" /></video>`).join('\n');
+    const images = this.draft.images.map((im) => `    <image id="${im.id}" ref="${im.assetRef}"><time start="${im.startMs}" duration="${im.durationMs}" material_start="0" /></image>`).join('\n');
+    const audios = (this.draft.audios || []).map((a) => `    <audio id="${a.id}" ref="${a.assetRef}"><time start="0" duration="1000" material_start="0" /></audio>`).join('\n');
+    const texts = this.draft.texts.map((t) => `    <text id="${t.id}"><content><sub text="${this._esc(t.text)}" /></content></text>`).join('\n');
+    return `<draft width="${this.draft.width || 1080}" height="${this.draft.height || 1920}">\n  <main>\n${videos}\n  </main>\n  <multi>\n${images}\n${audios}\n${texts}\n  </multi>\n</draft>\n`;
+  };
+  const origJob = fx.gateway.runEditJob.bind(fx.gateway);
+  fx.gateway.runEditJob = async (op, targetId, params, opts) => {
+    if (op === 'applyBlueprintTarget' && fx.gateway.pendingSelection) {
+      const expr = fx.gateway.pendingSelection;
+      if (expr.includes('<video')) {
+        const ref = /ref="([^"]+)"/.exec(expr)?.[1];
+        fx.gateway.draft.videos.push({ path: ref });
+        fx.gateway.pendingSelection = null;
+        fx.gateway.serviceRev++;
+        origWriteWs(params.workspaceRef);
+        return { ok: true, revision: fx.gateway.serviceRev, envelope: { err_code: 0, err_msg: 'success', result: {} }, draftSnapshot: fx.gateway._snapshot() };
+      }
+      if (expr.includes('<audio')) {
+        const ref = /ref="([^"]+)"/.exec(expr)?.[1];
+        fx.gateway.draft.audios = fx.gateway.draft.audios || [];
+        fx.gateway.draft.audios.push({ id: `aud${fx.gateway.draft.audios.length + 1}`, assetRef: ref });
+        fx.gateway.pendingSelection = null;
+        fx.gateway.serviceRev++;
+        origWriteWs(params.workspaceRef);
+        return { ok: true, revision: fx.gateway.serviceRev, envelope: { err_code: 0, err_msg: 'success', result: {} }, draftSnapshot: fx.gateway._snapshot() };
+      }
+    }
+    return origJob(op, targetId, params, opts);
+  };
+  const client = new DraftRuntimeClient({
+    gateway: fx.gateway,
+    workspaceRoot: join(fx.root, 'ws-all'),
+    pollMs: 1,
+    mirrorWriter: (src, dst) => {
+      if (failMirror) throw new Error('EPERM root mirror blocked');
+      writeFileSync(dst, readFileSync(src));
+    },
+  });
+  await client.openDraft({ draftDir: fx.draftDir });
+  await client.addVideo({ path: fx.videoFile });
+  failMirror = true;
+
+  const rCanvas = await client.setCanvasSize({ width: 1280, height: 720 });
+  assert.equal(rCanvas.commitStats.applyAttempts, 1);
+  assert.equal(rCanvas.commitStats.writeAttempts, 1);
+  assert.equal(rCanvas.commitStats.mirrorAttempts, 1);
+  assert.equal(rCanvas.commitStats.mirrorStatus, 'failed');
+  assert.equal(rCanvas.warnings[0].code, 'DRAFT_ROOT_MIRROR_FAILED');
+
+  const rVid2 = await client.addVideo({ path: fx.videoFile, durationMs: 2000 });
+  assert.equal(rVid2.commitStats.mirrorStatus, 'failed');
+  assert.equal(rVid2.warnings[0].code, 'DRAFT_ROOT_MIRROR_FAILED');
+
+  const rAud = await client.addAudio({ path: audioFile, durationMs: 1000 });
+  assert.equal(rAud.commitStats.mirrorStatus, 'failed');
+  assert.equal(rAud.warnings[0].code, 'DRAFT_ROOT_MIRROR_FAILED');
+
+  const rImg = await client.addImage({ path: fx.imageFile, durationMs: 1000 });
+  assert.equal(rImg.commitStats.mirrorStatus, 'failed');
+  assert.equal(rImg.warnings[0].code, 'DRAFT_ROOT_MIRROR_FAILED');
+
+  const rTxt = await client.addText({ text: '测试', durationMs: 1000 });
+  assert.equal(rTxt.commitStats.mirrorStatus, 'failed');
+  assert.equal(rTxt.warnings[0].code, 'DRAFT_ROOT_MIRROR_FAILED');
+  await client.close();
+
+  // 2) Explicit native write rejection (writeAttempts=1, writeSucceeded=0, persisted=false)
+  const rejFx = makeClientFixture();
+  await rejFx.client.openDraft({ draftDir: rejFx.draftDir });
+  await rejFx.client.addVideo({ path: rejFx.videoFile });
+  const origReqRej = rejFx.gateway.request.bind(rejFx.gateway);
+  rejFx.gateway.request = async (d, o, p, opts) => {
+    if (d === 'draft' && o === 'writeFile') return { ok: true, result: { accepted: false, reason: 'disk_full' } };
+    return origReqRej(d, o, p, opts);
+  };
+  await assert.rejects(
+    () => rejFx.client.addText({ text: 'reject-write' }),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_RUNTIME_REQUEST_REJECTED',
+  );
+  const rejTrace = rejFx.client.getLastCommitTrace();
+  assert.equal(rejTrace.applyAttempts, 1);
+  assert.equal(rejTrace.applySucceeded, 1);
+  assert.equal(rejTrace.writeAttempts, 1);
+  assert.equal(rejTrace.writeSucceeded, 0);
+  assert.equal(rejTrace.persisted, false);
+  await rejFx.client.close();
+
+  // 3) Save response timeout/disconnect (persisted='unknown', writeAttempts=1, writeSucceeded=0)
+  const toFx = makeClientFixture();
+  await toFx.client.openDraft({ draftDir: toFx.draftDir });
+  await toFx.client.addVideo({ path: toFx.videoFile });
+  const origReqTo = toFx.gateway.request.bind(toFx.gateway);
+  toFx.gateway.request = async (d, o, p, opts) => {
+    if (d === 'draft' && o === 'writeFile') throw new BlueprintKitError('DRAFT_RUNTIME_TIMEOUT', 'writeFile timed out');
+    return origReqTo(d, o, p, opts);
+  };
+  await assert.rejects(
+    () => toFx.client.addText({ text: 'timeout-write' }),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_RUNTIME_TIMEOUT' && e.persisted === 'unknown' && e.trace?.writeAttempts === 1 && e.trace?.writeSucceeded === 0,
+  );
+  await toFx.client.close();
+});

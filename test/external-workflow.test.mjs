@@ -474,3 +474,79 @@ test('editDraftDirect routes 1-4 ops with update_text without miscounting it as 
   assert.equal(r3.summary.counts.add_video, 1);
   assert.equal(r3.summary.counts.add_image, 1);
 });
+
+test('R1.1b-A3: pre-flight rejects stale/invalid 2-op and empty-draft requests before first write, and 2-op valid mix batches cleanly', async () => {
+  const { video, image } = makeAssets();
+  const root = tempDir('jyj-wf-drafts-');
+  const draftDir = makeDraft(root, 'Preflight Draft');
+  const bridge = new FakeBridge({ openProjectId: 'other-proj' });
+
+  const makeMockRuntime = ({ segmentCount, stateHash = 'H2', texts = [{ type: 'text', segId: 'SEG-T2', xmlId: 't2', text: '山城', subCount: 1, hasTemplate: false, hasRangeStyles: false }] }) => {
+    const writes = [];
+    const runtime = {
+      writes,
+      async start() {},
+      async openDraft() {},
+      getSessionInfo() { return { sessionId: 's', draftRef: 'local://d', workspaceDir: '/tmp/ws', revision: 1, segmentCount }; },
+      inspect() {
+        return {
+          state: { stateHash, verifiable: true, stateSource: 'canonical_draft_info_sha256' },
+          segments: texts,
+        };
+      },
+      async addVideo() { writes.push('addVideo'); return { type: 'add_video' }; },
+      async addImage() { writes.push('addImage'); return { type: 'add_image' }; },
+      async updateText() { writes.push('updateText'); return { type: 'update_text' }; },
+      async applyBatch(batchOps) {
+        writes.push(['applyBatch', batchOps.map((o) => o.type)]);
+        const sharedStats = { requestId: 'req-2op', applyAttempts: 1, applySucceeded: 1, writeAttempts: 1, writeSucceeded: 1, mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: true };
+        return batchOps.map((o) => ({ type: o.type, commitStats: sharedStats }));
+      },
+      readXml() { return '<draft></draft>'; },
+      async close() {},
+    };
+    return runtime;
+  };
+
+  // 1) [add_image, update_text(old H1)] -> rejected BEFORE addImage writes
+  const rt1 = makeMockRuntime({ segmentCount: 6, stateHash: 'H2' });
+  await assert.rejects(
+    () => editDraftDirect({
+      projectId: 'p1', draftDir, bridge, runtimeFactory: () => rt1,
+      operations: [
+        { type: 'add_image', path: image, startMs: 0, durationMs: 1000 },
+        { type: 'update_text', target: { segId: 'SEG-T2' }, expectedText: '山城', newText: '江边', expectedStateHash: 'H1' },
+      ],
+    }),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_STATE_STALE' && e.stage === 'preflight',
+  );
+  assert.equal(rt1.writes.length, 0);
+
+  // 2) Empty draft [add_video, update_text(nonexistent)] -> rejected BEFORE addVideo seeds main track
+  const rt2 = makeMockRuntime({ segmentCount: 0, stateHash: 'H0', texts: [] });
+  await assert.rejects(
+    () => editDraftDirect({
+      projectId: 'p1', draftDir, bridge, runtimeFactory: () => rt2,
+      operations: [
+        { type: 'add_video', path: video },
+        { type: 'update_text', target: { segId: 'SEG-MISSING' }, newText: '江边' },
+      ],
+    }),
+    (e) => e instanceof BlueprintKitError && e.code === 'TARGET_SEGMENT_NOT_FOUND',
+  );
+  assert.equal(rt2.writes.length, 0);
+
+  // 3) Valid 2-op [add_image, update_text(H2)] on non-empty draft -> single applyBatch, deduplicated commitStats (no double counting)
+  const rt3 = makeMockRuntime({ segmentCount: 6, stateHash: 'H2' });
+  const r3 = await editDraftDirect({
+    projectId: 'p1', draftDir, bridge, runtimeFactory: () => rt3,
+    operations: [
+      { type: 'add_image', path: image, startMs: 0, durationMs: 1000 },
+      { type: 'update_text', target: { segId: 'SEG-T2' }, expectedText: '山城', newText: '江边', expectedStateHash: 'H2' },
+    ],
+  });
+  assert.deepEqual(rt3.writes, [['applyBatch', ['add_image', 'update_text']]]);
+  assert.equal(r3.commitStats.requestCount, 1);
+  assert.equal(r3.commitStats.applyAttempts, 1);
+  assert.equal(r3.commitStats.writeAttempts, 1);
+});

@@ -599,8 +599,24 @@ export class DraftRuntimeClient {
     return gateway.runEditJob(operation, this._requireSession().sessionId, params, { timeoutMs: this.jobTimeoutMs, pollMs: this.pollMs, ...opts });
   }
 
-  async _syncInternal() {
+  async _syncInternal({ baselineHash = null } = {}) {
     const session = this._requireSession();
+    const resolvedBefore = resolveCanonicalDraftInfoPaths(session.draftDir);
+    if (resolvedBefore.canonicalDraftInfoPath !== session.draftInfoPath || resolvedBefore.timelineId !== session.timelineId) {
+      throw fail('DRAFT_STATE_STALE', `Canonical draft target changed before syncBlueprint (${session.draftInfoPath} -> ${resolvedBefore.canonicalDraftInfoPath})`, {
+        stage: 'before_sync',
+        expectedPath: session.draftInfoPath,
+        actualPath: resolvedBefore.canonicalDraftInfoPath,
+      });
+    }
+    const hashBeforeSync = this._readDraftInfoHash(session);
+    if (baselineHash && hashBeforeSync !== baselineHash) {
+      throw fail('DRAFT_STATE_STALE', 'Canonical draft_info.json changed between load and syncBlueprint', {
+        stage: 'load_to_sync',
+        hashBeforeLoad: baselineHash,
+        hashBeforeSync,
+      });
+    }
     const result = await this._runEditJob('syncBlueprint', {
       workspaceRef: session.workspaceDir,
       currentOnly: false,
@@ -612,11 +628,30 @@ export class DraftRuntimeClient {
         errCode: result?.envelope?.err_code, errMsg: result?.envelope?.err_msg, result,
       });
     }
+    const resolvedAfter = resolveCanonicalDraftInfoPaths(session.draftDir);
+    if (resolvedAfter.canonicalDraftInfoPath !== session.draftInfoPath || resolvedAfter.timelineId !== session.timelineId) {
+      throw fail('DRAFT_STATE_STALE', `Canonical draft target changed during syncBlueprint (${session.draftInfoPath} -> ${resolvedAfter.canonicalDraftInfoPath})`, {
+        stage: 'during_sync',
+        expectedPath: session.draftInfoPath,
+        actualPath: resolvedAfter.canonicalDraftInfoPath,
+      });
+    }
+    const hashAfterSync = this._readDraftInfoHash(session);
+    if (hashAfterSync !== hashBeforeSync) {
+      throw fail('DRAFT_STATE_STALE', 'Canonical draft_info.json changed during syncBlueprint', {
+        stage: 'during_sync',
+        hashBeforeSync,
+        hashAfterSync,
+      });
+    }
     session.revision = Number.isInteger(result.revision) ? result.revision : 0;
     session.baseRevision = Number.isInteger(result.baseRevision) ? result.baseRevision : session.revision;
     session.segmentCount = result.envelope?.result?.segment_count ?? null;
     session.lastSync = result;
     session.needsRefresh = false;
+    session.syncedDraftInfoHash = hashAfterSync;
+    session.syncedDraftInfoPath = session.draftInfoPath;
+    session.syncedTimelineId = session.timelineId;
     return result;
   }
 
@@ -660,11 +695,15 @@ export class DraftRuntimeClient {
       segmentCount: null,
       needsRefresh: false,
       lastSync: null,
+      syncedDraftInfoHash: null,
+      syncedDraftInfoPath: canonicalDraftInfoPath,
+      syncedTimelineId: timelineId,
     };
     this._session = session;
     try {
+      const hashBeforeLoad = this._readDraftInfoHash(session);
       await this._requestOk('player', 'load', { draftPath: canonicalDraftInfoPath, workspacePath: absDraftDir }, { targetId: sessionId, timeoutMs: 30000 });
-      const syncResult = await this._syncInternal();
+      const syncResult = await this._syncInternal({ baselineHash: hashBeforeLoad });
       return {
         sessionId,
         draftDir: absDraftDir,
@@ -861,15 +900,27 @@ export class DraftRuntimeClient {
   inspect({ projectId = null } = {}) {
     const session = this._requireSession();
     const resolvedNow = resolveCanonicalDraftInfoPaths(session.draftDir);
-    if (resolvedNow.canonicalDraftInfoPath !== session.draftInfoPath) {
-      throw fail('DRAFT_STATE_STALE', `Canonical draft target changed during inspect (${session.draftInfoPath} -> ${resolvedNow.canonicalDraftInfoPath})`);
+    if (resolvedNow.canonicalDraftInfoPath !== session.draftInfoPath || resolvedNow.timelineId !== session.timelineId) {
+      throw fail('DRAFT_STATE_STALE', `Canonical draft target changed during inspect (${session.draftInfoPath} -> ${resolvedNow.canonicalDraftInfoPath})`, {
+        stage: 'inspect',
+        expectedPath: session.draftInfoPath,
+        actualPath: resolvedNow.canonicalDraftInfoPath,
+      });
     }
     const hashBefore = this._readDraftInfoHash(session);
+    if (session.syncedDraftInfoHash && hashBefore !== session.syncedDraftInfoHash) {
+      throw fail('DRAFT_STATE_STALE', 'Canonical draft_info.json changed after syncBlueprint; refusing to pair stale XML with a newer draft hash', {
+        stage: 'sync_to_inspect',
+        syncedDraftInfoHash: session.syncedDraftInfoHash,
+        actualDraftInfoHash: hashBefore,
+      });
+    }
     const xml = this.readXml();
     const { idMap, resourceMap, selectionIndex } = this._readWorkspaceMaps(session);
     const hashAfter = this._readDraftInfoHash(session);
     if (hashBefore !== hashAfter) {
       throw fail('DRAFT_STATE_STALE', 'Canonical draft_info.json changed while reading workspace files', {
+        stage: 'during_inspect',
         hashBefore,
         hashAfter,
       });
@@ -1022,6 +1073,11 @@ export class DraftRuntimeClient {
     }
 
     if (Number.isInteger(revision)) session.revision = revision;
+    try {
+      session.syncedDraftInfoHash = this._readDraftInfoHash(session);
+    } catch {
+      session.syncedDraftInfoHash = null;
+    }
     if (trace) trace.stage = 'committed';
     return {
       bytes: Buffer.byteLength(content),
@@ -1561,27 +1617,36 @@ export class DraftRuntimeClient {
 
     // Non-empty draft: append sequentially to <main> via blueprint resource + selection
     // (calling `draft edit --add` a second time places clips at t=0 on <multi> instead of <main>).
-    const imported = await this._importMediaResource(absPath);
-    const startMs = materialStartMs ?? 0;
-    const resolvedDurationMs = durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
-    if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
-      throw fail('DRAFT_EDIT_FAILED', `cannot determine video durationMs for ${absPath}; pass durationMs explicitly or install ffprobe`);
+    const trace = this._beginTrace('addVideo', current);
+    try {
+      const imported = await this._importMediaResource(absPath);
+      const startMs = materialStartMs ?? 0;
+      const resolvedDurationMs = durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
+      if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
+        throw fail('DRAFT_EDIT_FAILED', `cannot determine video durationMs for ${absPath}; pass durationMs explicitly or install ffprobe`);
+      }
+      const id = `ext-video-${randomUUID().slice(0, 8)}`;
+      const fragment = `<video id="${id}" ref="${imported.assetRef}"><time material_start="${startMs}" duration="${resolvedDurationMs}" speed="1"/></video>`;
+      await this._stageSelection(`draft.select("main").appendXml(\`${fragment}\`);`);
+      const applied = await this._applyStagedEdit();
+      const xml = this.readXml();
+      const refVerified = new RegExp(`<video\\b[^>]*\\bref="${imported.assetRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(xml);
+      if (!refVerified) {
+        throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but video ref ${imported.assetRef} is missing from readback XML`, { xml, assetRef: imported.assetRef });
+      }
+      const commitStats = this._snapshotCommitStats(trace);
+      const warnings = [...trace.warnings];
+      return {
+        type: 'add_video', path: absPath, assetRef: imported.assetRef,
+        materialStartMs: startMs, durationMs: resolvedDurationMs,
+        revision: current.revision, refVerified,
+        commitStats,
+        ...(warnings.length ? { warnings } : {}),
+        committedBytes: applied.committed.bytes, onDiskBytes: applied.committed.onDiskBytes,
+      };
+    } finally {
+      this._activeTrace = null;
     }
-    const id = `ext-video-${randomUUID().slice(0, 8)}`;
-    const fragment = `<video id="${id}" ref="${imported.assetRef}"><time material_start="${startMs}" duration="${resolvedDurationMs}" speed="1"/></video>`;
-    await this._stageSelection(`draft.select("main").appendXml(\`${fragment}\`);`);
-    const applied = await this._applyStagedEdit();
-    const xml = this.readXml();
-    const refVerified = new RegExp(`<video\\b[^>]*\\bref="${imported.assetRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(xml);
-    if (!refVerified) {
-      throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but video ref ${imported.assetRef} is missing from readback XML`, { xml, assetRef: imported.assetRef });
-    }
-    return {
-      type: 'add_video', path: absPath, assetRef: imported.assetRef,
-      materialStartMs: startMs, durationMs: resolvedDurationMs,
-      revision: current.revision, refVerified,
-      committedBytes: applied.committed.bytes, onDiskBytes: applied.committed.onDiskBytes,
-    };
   }
 
   async _ensureWorkspaceFresh() {
@@ -1608,45 +1673,46 @@ export class DraftRuntimeClient {
     positiveInt(width, 'width');
     positiveInt(height, 'height');
     const session = await this._ensureWorkspaceFresh();
-    const targetPath = join(session.workspaceDir, 'target_draft.xml');
-    let xml;
+    const trace = this._beginTrace('setCanvasSize', session);
     try {
-      xml = readFileSync(targetPath, 'utf8');
-    } catch {
-      xml = this.readXml();
+      const targetPath = join(session.workspaceDir, 'target_draft.xml');
+      const xml = this.readXml();
+      if (!xml || !/<draft\b/.test(xml)) {
+        throw fail('DRAFT_APPLY_FAILED', 'Cannot locate <draft> root element in blueprint XML');
+      }
+      const updated = xml.replace(/<draft\b([^>]*)>/, (_match, attrs) => {
+        let next = attrs;
+        if (/\bwidth="[^"]*"/.test(next)) next = next.replace(/\bwidth="[^"]*"/, `width="${width}"`);
+        else next += ` width="${width}"`;
+        if (/\bheight="[^"]*"/.test(next)) next = next.replace(/\bheight="[^"]*"/, `height="${height}"`);
+        else next += ` height="${height}"`;
+        return `<draft${next}>`;
+      });
+      writeFileSync(targetPath, updated, 'utf8');
+      const applied = await this._applyStagedEdit();
+      const readback = this.readXml();
+      const m = readback.match(/<draft\b([^>]*)>/);
+      const attrs = m ? m[1] : '';
+      const gotW = Number((attrs.match(/\bwidth="(\d+)"/) || [])[1]);
+      const gotH = Number((attrs.match(/\bheight="(\d+)"/) || [])[1]);
+      if (gotW !== width || gotH !== height) {
+        throw fail('DRAFT_READBACK_MISMATCH', `Expected canvas ${width}x${height} after apply, got ${gotW}x${gotH}`, { readback });
+      }
+      const commitStats = this._snapshotCommitStats(trace);
+      const warnings = [...trace.warnings];
+      return {
+        type: 'set_canvas',
+        width: gotW,
+        height: gotH,
+        revision: session.revision,
+        commitStats,
+        ...(warnings.length ? { warnings } : {}),
+        committedBytes: applied.committed.bytes,
+        onDiskBytes: applied.committed.onDiskBytes,
+      };
+    } finally {
+      this._activeTrace = null;
     }
-    if (!xml || !/<draft\b/.test(xml)) {
-      xml = this.readXml();
-    }
-    if (!/<draft\b/.test(xml)) {
-      throw fail('DRAFT_APPLY_FAILED', 'Cannot locate <draft> root element in blueprint XML');
-    }
-    const updated = xml.replace(/<draft\b([^>]*)>/, (_match, attrs) => {
-      let next = attrs;
-      if (/\bwidth="[^"]*"/.test(next)) next = next.replace(/\bwidth="[^"]*"/, `width="${width}"`);
-      else next += ` width="${width}"`;
-      if (/\bheight="[^"]*"/.test(next)) next = next.replace(/\bheight="[^"]*"/, `height="${height}"`);
-      else next += ` height="${height}"`;
-      return `<draft${next}>`;
-    });
-    writeFileSync(targetPath, updated, 'utf8');
-    const applied = await this._applyStagedEdit();
-    const readback = this.readXml();
-    const m = readback.match(/<draft\b([^>]*)>/);
-    const attrs = m ? m[1] : '';
-    const gotW = Number((attrs.match(/\bwidth="(\d+)"/) || [])[1]);
-    const gotH = Number((attrs.match(/\bheight="(\d+)"/) || [])[1]);
-    if (gotW !== width || gotH !== height) {
-      throw fail('DRAFT_READBACK_MISMATCH', `Expected canvas ${width}x${height} after apply, got ${gotW}x${gotH}`, { readback });
-    }
-    return {
-      type: 'set_canvas',
-      width: gotW,
-      height: gotH,
-      revision: session.revision,
-      committedBytes: applied.committed.bytes,
-      onDiskBytes: applied.committed.onDiskBytes,
-    };
   }
 
   async addAudio({
@@ -1677,47 +1743,56 @@ export class DraftRuntimeClient {
     });
 
     const session = await this._ensureWorkspaceFresh();
-    const imported = await this._importMediaResource(absPath);
-    const resolvedDurationMs = durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
-    if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
-      throw fail('DRAFT_EDIT_FAILED', `cannot determine audio durationMs for ${absPath}; pass durationMs explicitly or install ffprobe`);
+    const trace = this._beginTrace('addAudio', session);
+    try {
+      const imported = await this._importMediaResource(absPath);
+      const resolvedDurationMs = durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
+      if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
+        throw fail('DRAFT_EDIT_FAILED', `cannot determine audio durationMs for ${absPath}; pass durationMs explicitly or install ffprobe`);
+      }
+      const clampedDurationMs = imported.durationMs ? Math.min(resolvedDurationMs, Math.max(1, imported.durationMs - materialStartMs)) : resolvedDurationMs;
+      const id = `ext-audio-${randomUUID().slice(0, 8)}`;
+      const fragment = buildAudioXml({
+        id,
+        assetRef: imported.assetRef,
+        startMs,
+        durationMs: clampedDurationMs,
+        materialStartMs,
+        volume,
+        fadeInMs,
+        fadeOutMs,
+        keyframes: normalizedKfs,
+      });
+      await this._stageSelection(`draft.select("multi").appendXml(\`${fragment}\`);`);
+      const applied = await this._applyStagedEdit();
+      const xml = this.readXml();
+      const refVerified = new RegExp(`<audio\\b[^>]*\\bref="${imported.assetRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(xml);
+      if (!refVerified) {
+        throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but audio ref ${imported.assetRef} is missing from readback XML`, { xml, assetRef: imported.assetRef });
+      }
+      const commitStats = this._snapshotCommitStats(trace);
+      const warnings = [...trace.warnings];
+      return {
+        type: 'add_audio',
+        path: absPath,
+        assetRef: imported.assetRef,
+        startMs,
+        durationMs: clampedDurationMs,
+        materialStartMs,
+        volume: Math.round(volume),
+        fadeInMs,
+        fadeOutMs,
+        keyframeCount: normalizedKfs.length,
+        revision: session.revision,
+        refVerified,
+        commitStats,
+        ...(warnings.length ? { warnings } : {}),
+        committedBytes: applied.committed.bytes,
+        onDiskBytes: applied.committed.onDiskBytes,
+      };
+    } finally {
+      this._activeTrace = null;
     }
-    const clampedDurationMs = imported.durationMs ? Math.min(resolvedDurationMs, Math.max(1, imported.durationMs - materialStartMs)) : resolvedDurationMs;
-    const id = `ext-audio-${randomUUID().slice(0, 8)}`;
-    const fragment = buildAudioXml({
-      id,
-      assetRef: imported.assetRef,
-      startMs,
-      durationMs: clampedDurationMs,
-      materialStartMs,
-      volume,
-      fadeInMs,
-      fadeOutMs,
-      keyframes: normalizedKfs,
-    });
-    await this._stageSelection(`draft.select("multi").appendXml(\`${fragment}\`);`);
-    const applied = await this._applyStagedEdit();
-    const xml = this.readXml();
-    const refVerified = new RegExp(`<audio\\b[^>]*\\bref="${imported.assetRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(xml);
-    if (!refVerified) {
-      throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but audio ref ${imported.assetRef} is missing from readback XML`, { xml, assetRef: imported.assetRef });
-    }
-    return {
-      type: 'add_audio',
-      path: absPath,
-      assetRef: imported.assetRef,
-      startMs,
-      durationMs: clampedDurationMs,
-      materialStartMs,
-      volume: Math.round(volume),
-      fadeInMs,
-      fadeOutMs,
-      keyframeCount: normalizedKfs.length,
-      revision: session.revision,
-      refVerified,
-      committedBytes: applied.committed.bytes,
-      onDiskBytes: applied.committed.onDiskBytes,
-    };
   }
 
   async addImage({ path, startMs = 0, durationMs = 3000, fadeInMs = 0, fadeOutMs = 0 } = {}) {
@@ -1727,20 +1802,32 @@ export class DraftRuntimeClient {
     nonNegativeInt(fadeInMs, 'fadeInMs');
     nonNegativeInt(fadeOutMs, 'fadeOutMs');
     const session = await this._ensureWorkspaceFresh();
-    const assetRef = await this._importImageAsset(absPath);
-    const id = `ext-image-${randomUUID().slice(0, 8)}`;
-    const fragment = buildOverlayImageXml({ id, assetRef, startMs, durationMs, fadeInMs, fadeOutMs });
-    await this._stageSelection(`draft.select("multi").appendXml(\`${fragment}\`);`);
-    const applied = await this._applyStagedEdit();
-    const xml = this.readXml();
-    const refVerified = new RegExp(`<image\\b[^>]*\\bref="${assetRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(xml);
-    if (!refVerified) {
-      throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but image ref ${assetRef} is missing from readback XML`, { xml, assetRef });
+    const trace = this._beginTrace('addImage', session);
+    try {
+      const assetRef = await this._importImageAsset(absPath);
+      const id = `ext-image-${randomUUID().slice(0, 8)}`;
+      const fragment = buildOverlayImageXml({ id, assetRef, startMs, durationMs, fadeInMs, fadeOutMs });
+      await this._stageSelection(`draft.select("multi").appendXml(\`${fragment}\`);`);
+      const applied = await this._applyStagedEdit();
+      const xml = this.readXml();
+      const refVerified = new RegExp(`<image\\b[^>]*\\bref="${assetRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`).test(xml);
+      if (!refVerified) {
+        throw fail('DRAFT_READBACK_MISMATCH', `applyBlueprintTarget succeeded but image ref ${assetRef} is missing from readback XML`, { xml, assetRef });
+      }
+      const commitStats = this._snapshotCommitStats(trace);
+      const warnings = [...trace.warnings];
+      return {
+        type: 'add_image', path: absPath, assetRef, startMs, durationMs, fadeInMs, fadeOutMs,
+        revision: session.revision, refVerified,
+        commitStats,
+        ...(warnings.length ? { warnings } : {}),
+        committedBytes: applied.committed.bytes,
+        onDiskBytes: applied.committed.onDiskBytes,
+        envelope: applied.result.envelope,
+      };
+    } finally {
+      this._activeTrace = null;
     }
-    return {
-      type: 'add_image', path: absPath, assetRef, startMs, durationMs, fadeInMs, fadeOutMs,
-      revision: session.revision, refVerified, envelope: applied.result.envelope,
-    };
   }
 
   async addText({ text, startMs = 0, durationMs = 3000, size = 12, color = '#FFFFFF', bold = true, x = 0, y = 0.32, scale = 1, rotation = 0 } = {}) {
@@ -1751,18 +1838,30 @@ export class DraftRuntimeClient {
     if (typeof color !== 'string' || !color.trim()) throw fail('INVALID_OPTIONS', '"color" must be a non-empty string');
     if (typeof bold !== 'boolean') throw fail('INVALID_OPTIONS', '"bold" must be a boolean');
     const session = await this._ensureWorkspaceFresh();
-    const id = `ext-text-${randomUUID().slice(0, 8)}`;
-    const fragment = buildAbsoluteTextXml({ id, text, startMs, durationMs, size, color, bold, x, y, scale, rotation });
-    await this._stageSelection(`draft.select("multi").appendXml(\`${escapeTemplateLiteral(fragment)}\`);`);
-    const applied = await this._applyStagedEdit();
-    const xml = this.readXml();
-    const contentVerified = decodeXmlEntities(xml).includes(text);
-    if (!contentVerified) {
-      throw fail('DRAFT_READBACK_MISMATCH', 'applyBlueprintTarget succeeded but the text is missing from readback XML', { xml, text });
+    const trace = this._beginTrace('addText', session);
+    try {
+      const id = `ext-text-${randomUUID().slice(0, 8)}`;
+      const fragment = buildAbsoluteTextXml({ id, text, startMs, durationMs, size, color, bold, x, y, scale, rotation });
+      await this._stageSelection(`draft.select("multi").appendXml(\`${escapeTemplateLiteral(fragment)}\`);`);
+      const applied = await this._applyStagedEdit();
+      const xml = this.readXml();
+      const contentVerified = decodeXmlEntities(xml).includes(text);
+      if (!contentVerified) {
+        throw fail('DRAFT_READBACK_MISMATCH', 'applyBlueprintTarget succeeded but the text is missing from readback XML', { xml, text });
+      }
+      const commitStats = this._snapshotCommitStats(trace);
+      const warnings = [...trace.warnings];
+      return {
+        type: 'add_text', text, startMs, durationMs, size, color, bold, revision: session.revision,
+        contentVerified,
+        commitStats,
+        ...(warnings.length ? { warnings } : {}),
+        committedBytes: applied.committed.bytes,
+        onDiskBytes: applied.committed.onDiskBytes,
+        envelope: applied.result.envelope,
+      };
+    } finally {
+      this._activeTrace = null;
     }
-    return {
-      type: 'add_text', text, startMs, durationMs, size, color, bold, revision: session.revision,
-      contentVerified, envelope: applied.result.envelope,
-    };
   }
 }

@@ -183,3 +183,23 @@ test('updatePlainTextInXml mutates only target sub@text, preserves T1/styles, an
   assert.equal(after2.segments.find((s) => s.xmlId === 't2').text, tricky);
   assert.equal(after2.segments.find((s) => s.xmlId === 't1').text, '山城');
 });
+
+test('updatePlainTextInXml preserves unbounded max_width/max_height=-1 only when transform has no explicit size/scale constraint', () => {
+  const unboundedXml = `<draft width="1280" height="720"><main></main><multi>
+    <text id="t_unbounded"><time start="0" duration="1000"/><content><sub text="山城" size="16"/></content><transform align-self="center" justify-self="center" offset_y="17.5%"></transform></text>
+    <text id="t_scaled"><time start="0" duration="1000"/><content><sub text="山城" size="16"/></content><transform align-self="center" justify-self="center" offset_y="17.5%" scale="0.75"></transform></text>
+    <text id="t_boxed"><time start="0" duration="1000"/><content><sub text="山城" size="16"/></content><transform align-self="center" justify-self="center" max_width="60%" overflow="wrap"></transform></text>
+  </multi></draft>`;
+
+  const r1 = updatePlainTextInXml(unboundedXml, { targetXmlId: 't_unbounded', expectedText: '山城', newText: '江边' });
+  assert.equal(r1.transformPreservedUnbounded, true);
+  assert.match(r1.xml, /<text id="t_unbounded">[\s\S]*?<transform align-self="center" justify-self="center" offset_y="17.5%" max_width="-1" max_height="-1"><\/transform>/);
+
+  const r2 = updatePlainTextInXml(unboundedXml, { targetXmlId: 't_scaled', expectedText: '山城', newText: '江边' });
+  assert.equal(r2.transformPreservedUnbounded, false);
+  assert.doesNotMatch(r2.xml, /<text id="t_scaled">[\s\S]*?max_width="-1"/);
+
+  const r3 = updatePlainTextInXml(unboundedXml, { targetXmlId: 't_boxed', expectedText: '山城', newText: '江边' });
+  assert.equal(r3.transformPreservedUnbounded, false);
+  assert.doesNotMatch(r3.xml, /<text id="t_boxed">[\s\S]*?max_width="-1"/);
+});

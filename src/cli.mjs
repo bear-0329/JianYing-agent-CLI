@@ -236,6 +236,28 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(JSON.stringify({ ok: false, code: error.code, message: error.message, errCode: error.errCode, errMsg: error.errMsg }, null, 2));
+  const payload = {
+    ok: false,
+    code: error.code,
+    message: error.message,
+    ...(error.errCode !== undefined ? { errCode: error.errCode } : {}),
+    ...(error.errMsg !== undefined ? { errMsg: error.errMsg } : {}),
+    ...(error.stage !== undefined ? { stage: error.stage } : {}),
+    ...(error.persisted !== undefined ? { persisted: error.persisted } : (error.trace?.persisted !== undefined ? { persisted: error.trace.persisted } : {})),
+    ...(error.trace?.requestId ? { requestId: error.trace.requestId } : {}),
+    ...(error.trace ? {
+      commitStats: {
+        applyAttempts: error.trace.applyAttempts,
+        applySucceeded: error.trace.applySucceeded,
+        writeAttempts: error.trace.writeAttempts,
+        writeSucceeded: error.trace.writeSucceeded,
+        mirrorAttempts: error.trace.mirrorAttempts,
+        mirrorSucceeded: error.trace.mirrorSucceeded,
+        mirrorStatus: error.trace.mirrorStatus,
+        persisted: error.trace.persisted,
+      },
+    } : {}),
+  };
+  console.error(JSON.stringify(payload, null, 2));
   process.exitCode = 1;
 });

@@ -487,12 +487,22 @@ export function resolvePlainTextTarget(parsed, { target, expectedText } = {}) {
   return matched;
 }
 
+const EXPLICIT_TRANSFORM_SIZE_KEYS = [
+  'max_width', 'max_height', 'width', 'height', 'scale', 'scale_x', 'scale_y',
+  'fit', 'padding-left', 'padding-right', 'padding-top', 'padding-bottom', 'overflow',
+];
+
 /**
  * Losslessly update only the `text` attribute of the single `<sub>` inside the
  * targeted `<text id="targetXmlId">` node, leaving all other attributes, styles,
- * transforms, and sibling nodes byte-for-byte untouched.
+ * and sibling nodes untouched.
+ *
+ * When `preserveUnboundedTransform` is true (default) and the node's `<transform>`
+ * has no explicit size/scale/overflow constraints (because native syncBlueprint
+ * omits `-1` max bounds on readback), explicitly re-declares `max_width="-1" max_height="-1"`
+ * so JianYing's compiler does not inject default 80%/20% bounds and shrink the text.
  */
-export function updatePlainTextInXml(xml, { targetXmlId, expectedText, newText } = {}) {
+export function updatePlainTextInXml(xml, { targetXmlId, expectedText, newText, preserveUnboundedTransform = true } = {}) {
   if (typeof xml !== 'string' || !xml) throw fail('DRAFT_XML_INVALID', 'xml must be a non-empty string');
   if (typeof targetXmlId !== 'string' || !targetXmlId) throw fail('INVALID_OPERATIONS', 'targetXmlId is required');
   if (typeof newText !== 'string' || !newText.length) throw fail('INVALID_OPERATIONS', 'newText must be a non-empty string');
@@ -545,13 +555,33 @@ export function updatePlainTextInXml(xml, { targetXmlId, expectedText, newText }
     });
   }
 
-  const escapedNew = escapeXmlAttrValue(newText);
-  const updatedXml = `${xml.slice(0, textSpan.valueStart)}${escapedNew}${xml.slice(textSpan.valueEnd)}`;
+  const edits = [{ start: textSpan.valueStart, end: textSpan.valueEnd, replacement: escapeXmlAttrValue(newText) }];
+  let transformPreservedUnbounded = false;
+  if (preserveUnboundedTransform) {
+    const transformNode = node.children.find((c) => c.tag === 'transform');
+    if (transformNode && transformNode.attrs.layout !== 'absolute') {
+      const hasExplicitConstraint = EXPLICIT_TRANSFORM_SIZE_KEYS.some((k) => transformNode.attrs[k] !== undefined);
+      if (!hasExplicitConstraint) {
+        const insertPos = transformNode.selfClosing ? transformNode.openTagEnd - 2 : transformNode.openTagEnd - 1;
+        edits.push({ start: insertPos, end: insertPos, replacement: ' max_width="-1" max_height="-1"' });
+        transformPreservedUnbounded = true;
+      }
+    }
+  }
+
+  // Apply edits from end to start so character offsets stay exact.
+  edits.sort((a, b) => b.start - a.start);
+  let updatedXml = xml;
+  for (const edit of edits) {
+    updatedXml = `${updatedXml.slice(0, edit.start)}${edit.replacement}${updatedXml.slice(edit.end)}`;
+  }
+
   return {
     xml: updatedXml,
     targetXmlId,
     previousText,
     newText,
+    transformPreservedUnbounded,
   };
 }
 

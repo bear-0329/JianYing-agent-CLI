@@ -454,9 +454,28 @@ function toolSuccessResult(payload) {
 function toolErrorResult(error) {
   const code = error && typeof error.code === 'string' && error.code ? error.code : 'INTERNAL_ERROR';
   const message = error && typeof error.message === 'string' ? error.message : String(error);
+  const body = { ok: false, code, message };
+  if (error && typeof error === 'object') {
+    if (error.stage !== undefined) body.stage = error.stage;
+    const persisted = error.persisted !== undefined ? error.persisted : error.trace?.persisted;
+    if (persisted !== undefined) body.persisted = persisted;
+    if (error.trace?.requestId) body.requestId = error.trace.requestId;
+    if (error.trace) {
+      body.commitStats = {
+        applyAttempts: error.trace.applyAttempts,
+        applySucceeded: error.trace.applySucceeded,
+        writeAttempts: error.trace.writeAttempts,
+        writeSucceeded: error.trace.writeSucceeded,
+        mirrorAttempts: error.trace.mirrorAttempts,
+        mirrorSucceeded: error.trace.mirrorSucceeded,
+        mirrorStatus: error.trace.mirrorStatus,
+        persisted: error.trace.persisted,
+      };
+    }
+  }
   return {
     isError: true,
-    content: [{ type: 'text', text: JSON.stringify({ ok: false, code, message }) }],
+    content: [{ type: 'text', text: JSON.stringify(body) }],
   };
 }
 

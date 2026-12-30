@@ -586,3 +586,67 @@ test('tools/call jianying_inspect_draft performs read-only inspection and reject
   assert.equal(closed, true);
   assert.equal(client.calls.some((c) => c.method === 'openDraft'), false);
 });
+
+test('R1.1b-C: MCP surfaces mirror warnings on success and preserves persisted=unknown + requestId on write timeout error', async () => {
+  const fx = makeTempDraftFixture();
+  const client = new FakeClient({}, { draftsRoot: fx.root, projects: [{ project_id: 'proj-1', draft_name: fx.name }] });
+
+  // 1) Mirror warning surfaced on success
+  const warnHandle = createMcpHandler({
+    client,
+    workflowOptions: { draftsRoot: fx.root },
+    runtimeFactory: () => ({
+      async start() {},
+      async openDraft() {},
+      getSessionInfo() { return { sessionId: 's1', draftRef: 'local://d', workspaceDir: '/tmp/ws', revision: 1, segmentCount: 1 }; },
+      async addText(args) {
+        return {
+          type: 'add_text', text: args.text, contentVerified: true,
+          commitStats: { requestId: 'req-mirror-1', applyAttempts: 1, applySucceeded: 1, writeAttempts: 1, writeSucceeded: 1, mirrorAttempts: 1, mirrorSucceeded: 0, mirrorStatus: 'failed', persisted: true },
+          warnings: [{ code: 'DRAFT_ROOT_MIRROR_FAILED', committed: true, message: 'root mirror failed' }],
+        };
+      },
+      readXml() { return '<draft></draft>'; },
+      async close() {},
+    }),
+  });
+  const okRes = await warnHandle({
+    jsonrpc: '2.0', id: 501, method: 'tools/call',
+    params: { name: 'jianying_edit_task', arguments: { projectId: 'proj-1', openAfter: false, operations: [{ type: 'add_text', text: 'hi' }] } },
+  });
+  assert.equal(okRes.result.isError, undefined);
+  const okBody = parseText(okRes.result);
+  assert.equal(okBody.edit.commitStats.mirrorStatus, 'failed');
+  assert.equal(okBody.edit.warnings[0].code, 'DRAFT_ROOT_MIRROR_FAILED');
+  assert.equal(okBody.edit.warnings[0].committed, true);
+
+  // 2) Unknown persistence error preserves persisted='unknown', requestId, commitStats
+  const timeoutHandle = createMcpHandler({
+    client,
+    workflowOptions: { draftsRoot: fx.root },
+    runtimeFactory: () => ({
+      async start() {},
+      async openDraft() {},
+      getSessionInfo() { return { sessionId: 's2', draftRef: 'local://d', workspaceDir: '/tmp/ws', revision: 1, segmentCount: 1 }; },
+      async addText() {
+        throw new BlueprintKitError('DRAFT_RUNTIME_TIMEOUT', 'writeFile timed out', {
+          persisted: 'unknown',
+          stage: 'write_canonical',
+          trace: { requestId: 'req-timeout-2', applyAttempts: 1, applySucceeded: 1, writeAttempts: 1, writeSucceeded: 0, mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: 'unknown' },
+        });
+      },
+      async close() {},
+    }),
+  });
+  const errRes = await timeoutHandle({
+    jsonrpc: '2.0', id: 502, method: 'tools/call',
+    params: { name: 'jianying_edit_task', arguments: { projectId: 'proj-1', openAfter: false, operations: [{ type: 'add_text', text: 'hi' }] } },
+  });
+  assert.equal(errRes.result.isError, true);
+  const errBody = parseText(errRes.result);
+  assert.equal(errBody.code, 'DRAFT_RUNTIME_TIMEOUT');
+  assert.equal(errBody.persisted, 'unknown');
+  assert.equal(errBody.requestId, 'req-timeout-2');
+  assert.equal(errBody.commitStats.writeAttempts, 1);
+  assert.equal(errBody.commitStats.writeSucceeded, 0);
+});

@@ -51,13 +51,16 @@ import {
 
 ## 直接外部编辑（推荐主路径）
 
-### 结构化操作 `operations`（1–50 项，按顺序执行）
+### 结构化操作 `operations`（1–200 项，共 6 类，按顺序执行）
 
 | type | 必填 | 可选 | 说明 |
 |---|---|---|---|
-| `add_video` | `path`（绝对存在文件） | — | 把完整源视频追加到主轨（原生 `draft edit --add type=video;resource=local://<abs>`） |
-| `add_image` | `path`（绝对存在文件） | `startMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认 3000） | 原生 `draft blueprint resource --import` + `draft blueprint selection` 把图片/透明 PNG 叠加到 `multi` 轨；标题建议整画布透明 PNG（如 1080×1920）。原生会归一化为居中铺满（`align-self/justify-self=center; width/height=100%`） |
-| `add_text` | `text`（非空字符串） | `startMs` 默认 0、`durationMs` 默认 3000、`size` 默认 12、`color` 默认 `#FFFFFF`、`bold` 默认 true、`x` 默认 0、`y` 默认 0.32、`scale` 默认 1、`rotation` 默认 0 | 用绝对布局模板写入文字（`layout="absolute" x y scale rotation max_width=-1 max_height=-1`，不触发 `-100707 static-layout`）；原生回读归一化为 `align-self/justify-self=center; offset_y="16%"`（`y=0.32` → 16%），按解码文本断言，不按像素 |
+| `set_canvas` | `width`、`height`（整数 ≥16） | — | 显式设置草稿画布尺寸 |
+| `add_video` | `path`（绝对存在文件） | `materialStartMs`（≥0）、`durationMs`（≥1） | 首段建主轨，后续段按顺序追加到 `<main>` |
+| `add_audio` | `path`（绝对存在文件） | `startMs`、`durationMs`、`materialStartMs`、`volume`（0..1000）、`fadeInMs`、`fadeOutMs`、`keyframes` | 添加独立音频轨到 `multi` |
+| `add_image` | `path`（绝对存在文件） | `startMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认 3000）、`fadeInMs`、`fadeOutMs` | 原生 `draft blueprint resource --import` + `draft blueprint selection` 把图片/透明 PNG 叠加到 `multi` 轨；标题建议整画布透明 PNG（标准 8-bit RGBA 与索引色 PLTE+tRNS 均已实测兼容） |
+| `add_text` | `text`（非空字符串） | `startMs` 默认 0、`durationMs` 默认 3000、`size` 默认 12、`color` 默认 `#FFFFFF`、`bold` 默认 true、`x` 默认 0、`y` 默认 0.32、`scale` 默认 1、`rotation` 默认 0 | 用绝对布局模板写入文字（`layout="absolute" x y scale rotation max_width=-1 max_height=-1`，不触发 `-100707 static-layout`）；原生回读归一化为 `align-self/justify-self=center; offset_y="16%"`（`y=0.32` → 16%） |
+| `update_text` | `target`（`{segId?,xmlId?,text?}`）、`newText` | `expectedText`、`expectedStateHash`（主草稿文件 SHA-256，不接受 `manifest`） | 定点修改单条已有普通单 `sub` `<text>` 文案；对省略了尺寸上限的语义 `<transform>` 自动显式保留 `max_width="-1" max_height="-1"`，防止原生编译器补入默认 80%/20% 上限导致文字缩小 |
 
 路径必须绝对且文件存在；未知字段/未知 type/越界数值抛 `INVALID_OPERATIONS`。媒体文件请保持原地可达（当前 POC/实现不搬迁素材到草稿目录；见「已知实测坑」）。
 
@@ -189,7 +192,8 @@ jianying-blueprint-kit status --ref local://my-draft
   4. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true）——**外部 Agent 直接编辑**：目标草稿必须未打开；6 类结构化操作（`set_canvas`/`add_video`/`add_audio`/`add_image`/`add_text`/`update_text`，1–200 项）由原生 `videoeditor-service` 落盘，随后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
   5. `jianying_export`（必填 `projectId`、`directory` 绝对路径；可选 `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs`）——先校验非空时间线，再导出并轮询
   6. `jianying_run_create_edit_and_export`（必填 `name`、`operations`、`directory`；可选 `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs`）——新建草稿 → 原生运行时直接编辑落盘 → 打开 → 校验 `preview.durationUs>0` → 导出 MP4 并轮询完成；返回 `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`
-- `operations` schema：`array`（1–50 项），每项为 `oneOf`：`{type:"add_video",path}` / `{type:"add_image",path,startMs?,durationMs?}` / `{type:"add_text",text,startMs?,durationMs?,size?,color?,bold?,x?,y?,scale?,rotation?}`；所有 `additionalProperties:false`。
+- `operations` schema：`array`（1–200 项），每项为 `oneOf` 共 6 类：`set_canvas` / `add_video` / `add_audio` / `add_image` / `add_text` / `update_text`；所有 `additionalProperties:false`。
+- **串行复查要求**：在同一 MCP stdio 会话中先调用 `jianying_edit_task` 后调用 `jianying_inspect_draft` 复查时，必须等待编辑请求返回响应后再发送查询请求，避免并发流水线读到落盘前的旧状态。
 - 成功返回 `content[0].text` 为 `{"ok":true,...}` JSON；参数校验失败或 `BlueprintKitError` 返回 `{"isError":true,"content":[{"type":"text","text":"{\"ok\":false,\"code\":\"...\",\"message\":\"...\"}"}]}`，MCP 进程不崩溃；参数校验错误码 `INVALID_ARGUMENTS`，运行时业务错误保留原码（如 `DRAFT_IS_OPEN_IN_EDITOR`、`EMPTY_TIMELINE`、`DRAFT_COMMAND_FAILED`）。
 - 接入 Cursor / Claude Desktop：`npm install -g .` 后把 `which jianying-mcp` 绝对路径填入 `mcpServers.<name>.command`，`args: []`；或 `command:"/abs/node", args:["/abs/repo/src/mcp.mjs"]`；建议显式 `env.JIANYING_NATIVE_BRIDGE_DISCOVERY`。示例见 `README.md`。
 
@@ -209,7 +213,7 @@ npm test   # node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs
 1. **内部私有协议**：`videoeditor-service` 的 socket 路径、握手字段、`edit` 操作名随剪映版本可能变化（实测 12.0.0 build 13700）。包内隔离在 `src/draft-runtime.mjs`；升级需回归，不匹配时抛 `DRAFT_RUNTIME_*` 错误而非静默降级。
 2. **草稿打开状态**：外部编辑期间目标草稿必须在剪映中**未打开**（编辑的是 canonical `draft_info.json`，打开时 App 持有 `.locked` 并可能覆盖）；工作流编辑落盘后再 `openDraft({confirmSwitch:true})` 打开，因此会切走当前打开草稿。已打开目标会抛 `DRAFT_IS_OPEN_IN_EDITOR`（附 `projectId`/`openProjectId`）。
 3. **媒体资源**：`add_video`/`add_image` 引用绝对路径素材，当前实现不搬迁/归档进草稿目录，跳过宿主 `hge` 的 media prepare；本机路径有效时剪映打开/导出正常。请保持素材文件原地可达；移动/删除源文件会导致草稿离线媒体。
-4. **文本布局与定点修改缩放**：语义布局（`justify-self/align-self/padding-bottom`）在 headless 触发 `-100707 static-layout`；绝对布局模板已实测绕过，但原生回读归一化为 `align-self/justify-self=center; offset_y=16%`（`y=0.32`），不要按像素断言。另据剪映 12.1.0 实测：对通过 `add_text` 新建的普通文字首次执行 `update_text` 时，原生 `applyBlueprintTarget` 会在编译期引入一次性 `transform.scale≈0.867857` 归一化（1280×720 下字高约缩至 86.8%），但后续二次及以上往返修改不再累积缩小（同文案 0px 漂移）；对像素级排版要求极高的标题仍推荐使用整画布透明 PNG（标准 8-bit RGBA 与索引色 PLTE+tRNS 均已实测兼容）。
+4. **文本布局与定点修改无损保持**：语义布局（`justify-self/align-self/padding-bottom`）在 headless 触发 `-100707 static-layout`；绝对布局模板已实测绕过，原生回读会归一化为 `align-self/justify-self=center; offset_y=...` 并省略 `max_width="-1" max_height="-1"`。若原地更新文本时不显式保留 `-1`，剪映 12.1.0 编译器会按默认 `max_width="80%" max_height="20%"` 触发 `scale="0.867857"` 缩小；当前 `updatePlainTextInXml` 已对无显式尺寸/缩放约束的 `<transform>` 自动补回 `max_width="-1" max_height="-1"`（已有显式约束的节点原样保留），实测同文案修改与连续往返均为 0 px 误差。透明 PNG（标准 8-bit RGBA 与索引色 PLTE+tRNS 均实测兼容）仍是花字/复杂排版的首选路线。
 5. **空时间线**：`start_export` 空时间线原生返回 409 `window_not_ready`/弹「无法导出，时间线为空」；内核在调用前用 `preview.durationUs<=0` 拦截为 `EMPTY_TIMELINE`。
 6. **`BlueprintKit` shadow 限制**：通过 `lyra-cli` 写入只落在 `<hub草稿>/.agent/w/<ref>/draft_info.json`，剪映 UI 看不到，无法直接导出；真实落盘必须走 `DraftRuntimeClient`/`runDirect*`（或兼容保留的旧内置 Studio Agent 路径）。
 7. **single-instance / 清理**：每个 `DraftRuntimeClient` 自启独立 `videoeditor-service`（不占用宿主 service socket）；`close()` 销毁会话、关闭 gateway、SIGTERM 子进程（1.8s 后 SIGKILL）并清理 socket。日志留在 `$TMPDIR/jianying-blueprint-kit-videoeditor-<pid>.log` 供排查。不要把 POC/测试草稿当用户草稿清理，删除草稿前先确认。
