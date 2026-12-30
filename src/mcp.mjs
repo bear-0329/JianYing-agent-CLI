@@ -25,7 +25,7 @@ const SERVER_INSTRUCTIONS = [
   'Tools operate on real JianYing drafts: jianying_create_draft, jianying_get_preview_state, jianying_edit_task,',
   'jianying_export, jianying_run_create_edit_and_export.',
   'Editing is done by YOUR agent: jianying_edit_task / jianying_run_create_edit_and_export apply structured operations',
-  '(add_video, add_image, add_text) directly through the local native videoeditor-service runtime. They do NOT call',
+  '(set_canvas, add_video, add_audio, add_image, add_text, update_text) directly through the local native videoeditor-service runtime. They do NOT call',
   'POST /editor/task or the built-in Studio Agent and consume no JianYing agent credits or LLM quota.',
   'Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
   'All tool results are JSON text content: {ok:true,...} on success, or isError:true with {ok:false,code,message}.',
@@ -131,11 +131,33 @@ const OPERATION_SCHEMA = {
       required: ['type', 'text'],
       additionalProperties: false,
     },
+    {
+      type: 'object',
+      description: '定点修改单条已有普通文字（仅支持单一 sub 的 <text>，拒绝模板/多 sub 富文本/字幕）。 / In-place text update for one existing plain single-sub <text> segment.',
+      properties: {
+        type: { type: 'string', const: 'update_text', description: '操作类型：update_text。 / Operation type: update_text.' },
+        target: {
+          type: 'object',
+          description: '目标定位凭据（优先 segId，或 xmlId，或唯一 text）。 / Target locator (prefer segId, or xmlId, or unique text).',
+          properties: {
+            segId: s('持久片段 UUID（来自 inspectDraft / id_map.json）。 / Stable segment UUID.', { type: 'string', minLength: 1 }),
+            xmlId: s('当前工作区 XML 节点 id。 / Current workspace XML node id.', { type: 'string', minLength: 1 }),
+            text: s('仅当全文唯一时按旧文案匹配；多条同名会拒绝。 / Exact text match (rejected if ambiguous).', { type: 'string', minLength: 1 }),
+          },
+          additionalProperties: false,
+        },
+        expectedText: s('可选：期望的旧文案，不符时拒绝写入。 / Optional expected current text for optimistic check.', { type: 'string' }),
+        newText: s('替换后的新文案（非空字符串）。 / Replacement text (non-empty string).', { type: 'string', minLength: 1 }),
+        expectedStateHash: s('可选：上次只读查询的工程状态摘要（不符时抛 DRAFT_STATE_STALE）。 / Optional stateHash from inspectDraft to guard against concurrent edits.', { type: 'string', minLength: 1 }),
+      },
+      required: ['type', 'target', 'newText'],
+      additionalProperties: false,
+    },
   ],
 };
 const OPERATIONS_SCHEMA = {
   type: 'array',
-  description: '按顺序执行的结构化编辑操作（1–200 项）：set_canvas 设置画布、add_video 添加主轨视频、add_audio 添加独立音频轨、add_image 叠加透明 PNG 贴图、add_text 写入绝对布局文字。 / Ordered structured edit operations (1–200 items).',
+  description: '按顺序执行的结构化编辑操作（1–200 项）：set_canvas 设置画布、add_video 添加主轨视频、add_audio 添加独立音频轨、add_image 叠加透明 PNG 贴图、add_text 写入绝对布局文字、update_text 定点修改普通文字。 / Ordered structured edit operations (1–200 items).',
   items: OPERATION_SCHEMA,
   minItems: 1,
   maxItems: 200,

@@ -12,6 +12,7 @@ import { resolve } from 'node:path';
 import { BlueprintKit, LocalLyraExecutor } from './blueprint-kit.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
 import {
+  inspectDraft,
   runDirectEditTask,
   runDirectEditAndExport,
   runDirectCreateEditAndExport,
@@ -99,12 +100,13 @@ async function main() {
       '',
       'Direct external-agent commands (native bridge + direct native draft runtime; NO built-in Studio Agent / credits):',
       '  create-draft        --name <name> [--draft-id <id>] [--discovery <path>]',
+      '  inspect-draft       (--project-id <id> | --draft-dir <abs> | --draft-name <name>) [--workspace-dir <abs>] [--drafts-root <abs>]',
       '  edit-task           --project-id <id> (--operations <json> | --ops-file <path>) [--no-open] [--draft-dir <abs>] [--workspace-dir <abs>] [--drafts-root <abs>]',
       '  export              --project-id <id> --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video] [--request-id id] [--no-wait]',
       '  run-export          --project-id <id> (--operations <json> | --ops-file <path>) --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video]',
       '  run-create-export   --name <name> (--operations <json> | --ops-file <path>) --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video]',
       '',
-      '  Operations JSON: [{"type":"add_video","path":"/abs/main.mp4"},{"type":"add_image","path":"/abs/title.png"},{"type":"add_text","text":"标题","startMs":0,"durationMs":3000}]',
+      '  Operations JSON supports: set_canvas, add_video, add_audio, add_image, add_text, update_text (1-200 items).',
       '  Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
       '',
       'Auxiliary blueprint commands (require a lyra-cli-authorized host shell; write lyra shadow workspace only):',
@@ -170,6 +172,17 @@ async function main() {
     if (!args.name) throw new Error('--name is required');
     const client = makeBridge(args);
     out = await client.createDraft({ name: String(args.name), draftId: args['draft-id'] });
+  } else if (command === 'inspect-draft') {
+    if (!args['project-id'] && !args['draft-dir'] && !args['draft-name']) {
+      throw new Error('one of --project-id, --draft-dir, or --draft-name is required');
+    }
+    out = await inspectDraft({
+      ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      ...commonEditArgs(args),
+      ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
+    });
   } else if (command === 'export') {
     if (!args['project-id']) throw new Error('--project-id is required');
     if (!args.directory) throw new Error('--directory is required');

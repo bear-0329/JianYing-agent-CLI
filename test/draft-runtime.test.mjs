@@ -203,6 +203,12 @@ class FakeRuntimeGateway {
     writeFileSync(join(ws, 'current_draft.xml'), xml);
     writeFileSync(join(ws, 'target_draft.xml'), xml);
     writeFileSync(join(ws, 'resource_map.json'), JSON.stringify(this.draft.resourceMap, null, 2));
+    const idMap = [
+      ...this.draft.videos.map((_, i) => ({ seg_id: `SEG-V${i + 1}`, xml_id: `v${i + 1}` })),
+      ...this.draft.images.map((im) => ({ seg_id: `SEG-${im.id}`, xml_id: im.id })),
+      ...this.draft.texts.map((t) => ({ seg_id: `SEG-${t.id}`, xml_id: t.id })),
+    ];
+    writeFileSync(join(ws, 'id_map.json'), JSON.stringify(idMap, null, 2));
   }
   async runEditJob(operation, targetId, params, opts = {}) {
     this.calls.push({ kind: 'job', operation, targetId, params, opts });
@@ -225,14 +231,17 @@ class FakeRuntimeGateway {
       if (args[1] === 'blueprint' && args[2] === 'resource') {
         const ws = args[args.indexOf('--workspace') + 1];
         const imported = JSON.parse(args[args.indexOf('--import') + 1]);
-        const p = imported[0].path;
-        let entry = this.draft.resourceMap.find((e) => e.path === p);
-        if (!entry) {
-          entry = { asset_id: `image${this.draft.resourceMap.length + 1}`, path: p, type: 'image' };
-          this.draft.resourceMap.push(entry);
+        for (const item of imported) {
+          const p = item.path;
+          let entry = this.draft.resourceMap.find((e) => e.path === p);
+          if (!entry) {
+            const kind = p.endsWith('.mp4') ? 'video' : (p.endsWith('.wav') || p.endsWith('.mp3') ? 'audio' : 'image');
+            entry = { asset_id: `${kind}${this.draft.resourceMap.length + 1}`, path: p, type: kind, ...(kind !== 'image' ? { duration_ms: 2000 } : {}) };
+            this.draft.resourceMap.push(entry);
+          }
         }
         writeFileSync(join(ws, 'resource_map.json'), JSON.stringify(this.draft.resourceMap, null, 2));
-        return { ok: true, draftChanged: false, revision: this.serviceRev, envelope: { err_code: 0, result: { imported_count: 1 } } };
+        return { ok: true, draftChanged: false, revision: this.serviceRev, envelope: { err_code: 0, result: { imported_count: imported.length } } };
       }
       if (args[1] === 'blueprint' && args[2] === 'selection') {
         this.pendingSelection = args[args.indexOf('--selection') + 1].replace(/\\([`\\])/g, '$1');
@@ -407,5 +416,105 @@ test('DraftRuntimeClient applyBatch rejects out-of-range audio volume', async ()
     () => client.applyBatch([{ type: 'add_audio', path: videoFile, volume: 1500, durationMs: 1000 }]),
     (e) => e instanceof BlueprintKitError && e.code === 'INVALID_OPTIONS',
   );
+  await client.close();
+});
+
+test('DraftRuntimeClient inspectDraft is strictly read-only and updateText enforces stateHash and disambiguation', async () => {
+  const { draftDir, videoFile, gateway, client } = makeClientFixture();
+  await client.openDraft({ draftDir });
+  await client.addVideo({ path: videoFile });
+  await client.addText({ text: '山城', startMs: 500, durationMs: 1000, color: '#FFFFFF' });
+  await client.addText({ text: '山城', startMs: 2500, durationMs: 1000, color: '#FFD400' });
+  await client.closeSession();
+
+  const beforeDraftBytes = readFileSync(join(draftDir, 'draft_info.json'), 'utf8');
+  const callsBeforeInspect = gateway.calls.length;
+  const inspected = await client.inspectDraft({ draftDir, projectId: 'p-insp' });
+  const inspectCalls = gateway.calls.slice(callsBeforeInspect);
+  assert.equal(inspectCalls.some((c) => c.operation === 'applyBlueprintTarget' || c.operation === 'writeFile'), false);
+  assert.equal(readFileSync(join(draftDir, 'draft_info.json'), 'utf8'), beforeDraftBytes);
+  assert.equal(inspected.counts.text, 2);
+  const texts = inspected.segments.filter((s) => s.type === 'text');
+  assert.equal(texts[0].text, '山城');
+  assert.equal(texts[1].text, '山城');
+
+  // Stale stateHash rejected with zero writes
+  const callsBeforeStale = gateway.calls.length;
+  await assert.rejects(
+    () => client.updateText({ target: { segId: texts[1].segId }, expectedText: '山城', newText: '江边', expectedStateHash: 'stale-hash' }),
+    (e) => e instanceof BlueprintKitError && e.code === 'DRAFT_STATE_STALE',
+  );
+  assert.equal(gateway.calls.slice(callsBeforeStale).some((c) => c.operation === 'writeFile'), false);
+
+  // Ambiguous text-only rejected with zero writes
+  await assert.rejects(
+    () => client.updateText({ target: { text: '山城' }, expectedText: '山城', newText: '江边' }),
+    (e) => e instanceof BlueprintKitError && e.code === 'AMBIGUOUS_TEXT_TARGET',
+  );
+
+  // Targeted update of T2 succeeds with 1 apply + 1 writeFile
+  const callsBeforeUpdate = gateway.calls.length;
+  const updated = await client.updateText({
+    target: { segId: texts[1].segId },
+    expectedText: '山城',
+    newText: '江边',
+    expectedStateHash: inspected.state.stateHash,
+  });
+  const updateCalls = gateway.calls.slice(callsBeforeUpdate);
+  assert.equal(updateCalls.filter((c) => c.operation === 'applyBlueprintTarget').length, 1);
+  assert.equal(updateCalls.filter((c) => c.operation === 'writeFile').length, 1);
+  assert.equal(updated.type, 'update_text');
+  assert.equal(updated.previousText, '山城');
+  assert.equal(updated.newText, '江边');
+  assert.equal(updated.contentVerified, true);
+
+  const afterInspect = client.inspect();
+  const afterTexts = afterInspect.segments.filter((s) => s.type === 'text');
+  assert.equal(afterTexts[0].text, '山城');
+  assert.equal(afterTexts[1].text, '江边');
+  await client.close();
+});
+
+test('DraftRuntimeClient applyBatch mixes update_text with add_video/add_image/add_audio in 1 commit and rejects pre-commit errors with zero writes', async () => {
+  const { root, draftDir, videoFile, imageFile, gateway, client } = makeClientFixture();
+  const audioFile = join(root, 'tone.wav');
+  writeFileSync(audioFile, 'fake-wav');
+  await client.openDraft({ draftDir });
+  await client.addVideo({ path: videoFile });
+  await client.addText({ text: '山城', startMs: 500, durationMs: 1000 });
+  await client.addText({ text: '山城', startMs: 2500, durationMs: 1000 });
+
+  const inspected = client.inspect();
+  const t2 = inspected.segments.filter((s) => s.type === 'text')[1];
+
+  // Failure on last item (missing path) must reject BEFORE any resource import or writeFile
+  const callsBeforeFail = gateway.calls.length;
+  await assert.rejects(
+    () => client.applyBatch([
+      { type: 'update_text', target: { segId: t2.segId }, expectedText: '山城', newText: '江边', expectedStateHash: inspected.state.stateHash },
+      { type: 'add_video', path: videoFile, durationMs: 2000 },
+      { type: 'add_image', path: imageFile, startMs: 200, durationMs: 1000 },
+      { type: 'add_audio', path: join(root, 'missing.wav'), startMs: 500, durationMs: 1000 },
+    ]),
+    (e) => e instanceof BlueprintKitError && e.code === 'INVALID_OPERATION_PATH',
+  );
+  assert.equal(gateway.calls.slice(callsBeforeFail).length, 0);
+
+  // Valid 4-op mixed batch commits in 1 applyBlueprintTarget + 1 writeFile
+  const callsBeforeBatch = gateway.calls.length;
+  const results = await client.applyBatch([
+    { type: 'update_text', target: { segId: t2.segId }, expectedText: '山城', newText: '江边', expectedStateHash: inspected.state.stateHash },
+    { type: 'add_video', path: videoFile, durationMs: 2000 },
+    { type: 'add_image', path: imageFile, startMs: 6200, durationMs: 1000 },
+    { type: 'add_audio', path: audioFile, startMs: 6500, durationMs: 1000, volume: 100 },
+  ]);
+  const batchCalls = gateway.calls.slice(callsBeforeBatch);
+  assert.equal(batchCalls.filter((c) => c.operation === 'applyBlueprintTarget').length, 1);
+  assert.equal(batchCalls.filter((c) => c.operation === 'writeFile').length, 1);
+  assert.deepEqual(results.map((r) => r.type), ['update_text', 'add_video', 'add_image', 'add_audio']);
+  assert.equal(results[0].contentVerified, true);
+  assert.deepEqual(results[0].commitStats, { applyCount: 1, writeCount: 1 });
+  assert.match(gateway.lastTargetXml, /text="江边"/);
+  assert.match(gateway.lastTargetXml, /text="山城"/);
   await client.close();
 });

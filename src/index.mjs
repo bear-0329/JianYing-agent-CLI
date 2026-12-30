@@ -18,9 +18,21 @@ export {
   VideoEditorGateway,
   initBlueprintWorkspace,
   buildOverlayImageXml,
+  buildAudioXml,
   buildAbsoluteTextXml,
 } from './draft-runtime.mjs';
 export {
+  parseBlueprintDraft,
+  resolvePlainTextTarget,
+  updatePlainTextInXml,
+  diffDraftSegments,
+  extractSelectionManifest,
+  escapeXmlAttrValue,
+  parseXmlElementTree,
+} from './draft-xml.mjs';
+export {
+  inspectDraft,
+  inspectDraftDirect,
   editDraftDirect,
   runDirectEditTask,
   runDirectEditAndExport,

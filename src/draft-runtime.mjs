@@ -18,6 +18,12 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { BlueprintKitError } from './errors.mjs';
+import {
+  parseBlueprintDraft,
+  resolvePlainTextTarget,
+  updatePlainTextInXml,
+  extractSelectionManifest,
+} from './draft-xml.mjs';
 
 function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
@@ -639,6 +645,77 @@ export class DraftRuntimeClient {
     return readFileSync(join(session.workspaceDir, 'target_draft.xml'), 'utf8');
   }
 
+  _readDraftInfoHash(session) {
+    return createHash('sha256').update(readFileSync(session.draftInfoPath)).digest('hex');
+  }
+
+  _readWorkspaceMaps(session) {
+    const readJsonArray = (filename) => {
+      const p = join(session.workspaceDir, filename);
+      if (!existsSync(p)) return [];
+      try {
+        const parsed = JSON.parse(readFileSync(p, 'utf8'));
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+    const selectionPath = join(session.workspaceDir, 'selection_index.txt');
+    const selectionIndex = existsSync(selectionPath) ? readFileSync(selectionPath, 'utf8') : null;
+    return {
+      idMap: readJsonArray('id_map.json'),
+      resourceMap: readJsonArray('resource_map.json'),
+      selectionIndex,
+    };
+  }
+
+  _assertExpectedStateHash(session, expectedStateHash) {
+    if (expectedStateHash === undefined || expectedStateHash === null) return;
+    if (typeof expectedStateHash !== 'string' || !expectedStateHash.trim()) {
+      throw fail('INVALID_OPTIONS', '"expectedStateHash" must be a non-empty string when provided');
+    }
+    const draftInfoHash = this._readDraftInfoHash(session);
+    const { selectionIndex } = this._readWorkspaceMaps(session);
+    const manifest = extractSelectionManifest(selectionIndex);
+    if (expectedStateHash !== draftInfoHash && expectedStateHash !== manifest) {
+      throw fail('DRAFT_STATE_STALE', `Draft state changed since last read (expected ${expectedStateHash}, actual draftInfoHash=${draftInfoHash})`, {
+        expectedStateHash,
+        actualDraftInfoHash: draftInfoHash,
+        actualManifest: manifest,
+      });
+    }
+  }
+
+  /**
+   * Read-only inspection of the currently opened draft session.
+   * Never mutates target_draft.xml, never calls applyBlueprintTarget or draft/writeFile.
+   */
+  inspect({ projectId = null } = {}) {
+    const session = this._requireSession();
+    const xml = this.readXml();
+    const { idMap, resourceMap, selectionIndex } = this._readWorkspaceMaps(session);
+    const draftInfoHash = this._readDraftInfoHash(session);
+    return parseBlueprintDraft({
+      xml,
+      idMap,
+      resourceMap,
+      selectionIndex,
+      draftInfoHash,
+      projectId,
+      draftDir: session.draftDir,
+      sessionRevision: session.revision,
+    });
+  }
+
+  /**
+   * Open a closed draft in read-only mode (player/create + load + syncBlueprint)
+   * and return the structured inspection result without modifying the draft.
+   */
+  async inspectDraft({ draftDir, workspaceDir, projectId = null } = {}) {
+    await this.openDraft({ draftDir, workspaceDir });
+    return this.inspect({ projectId });
+  }
+
   getSessionInfo() {
     const session = this._requireSession();
     return {
@@ -786,9 +863,12 @@ export class DraftRuntimeClient {
   }
 
   /**
-   * Apply multiple non-empty-draft operations (set_canvas, add_video, add_audio,
-   * add_image, add_text) in a single resource-import + single target_draft.xml
-   * commit (`applyBlueprintTarget`). Dramatically faster than per-op applies.
+   * Apply multiple non-empty-draft operations (update_text, set_canvas, add_video,
+   * add_audio, add_image, add_text) in a single resource-import + single
+   * target_draft.xml commit (`applyBlueprintTarget` + `draft/writeFile`).
+   * Validates ALL operations (paths, options, state hashes, and update_text
+   * targets) BEFORE importing resources or touching target_draft.xml so that any
+   * pre-commit failure leaves zero partial writes.
    */
   async applyBatch(ops) {
     if (!Array.isArray(ops) || ops.length === 0) return [];
@@ -797,33 +877,113 @@ export class DraftRuntimeClient {
       throw fail('DRAFT_BATCH_REQUIRES_SEEDED_MAIN', 'applyBatch requires an already-seeded <main> track');
     }
 
-    const mediaPaths = [];
-    for (const op of ops) {
-      if (op.type === 'add_video' || op.type === 'add_audio' || op.type === 'add_image') {
-        mediaPaths.push(assertExistingAbsoluteFile(op.path, 'path'));
-      }
-    }
-    const resourceByPath = mediaPaths.length ? await this._importMediaResources(mediaPaths) : new Map();
-
-    const targetPath = join(session.workspaceDir, 'target_draft.xml');
-    let xml = '';
-    try { xml = readFileSync(targetPath, 'utf8'); } catch { /* fallback below */ }
-    if (!xml || !/<draft\b/.test(xml)) xml = this.readXml();
-    if (!/<draft\b/.test(xml)) {
+    const baseXml = this.readXml();
+    if (!baseXml || !/<draft\b/.test(baseXml)) {
       throw fail('DRAFT_APPLY_FAILED', 'Cannot locate <draft> root element in blueprint XML');
     }
+    const { idMap, resourceMap, selectionIndex } = this._readWorkspaceMaps(session);
+    const draftInfoHash = this._readDraftInfoHash(session);
 
+    // Phase 1: full pre-validation before any resource import or disk write.
+    const mediaPaths = [];
+    let workingXml = baseXml;
+    const preResolvedUpdates = new Map();
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (!op || typeof op !== 'object') throw fail('INVALID_OPERATIONS', `batch op[${i}] must be an object`);
+      if (op.type === 'set_canvas') {
+        positiveInt(op.width, 'width');
+        positiveInt(op.height, 'height');
+      } else if (op.type === 'add_video') {
+        mediaPaths.push(assertExistingAbsoluteFile(op.path, 'path'));
+        if (op.materialStartMs !== undefined) nonNegativeInt(op.materialStartMs, 'materialStartMs');
+        if (op.durationMs !== undefined) positiveInt(op.durationMs, 'durationMs');
+      } else if (op.type === 'add_audio') {
+        mediaPaths.push(assertExistingAbsoluteFile(op.path, 'path'));
+        nonNegativeInt(op.startMs ?? 0, 'startMs');
+        nonNegativeInt(op.materialStartMs ?? 0, 'materialStartMs');
+        const vol = op.volume ?? 100;
+        finiteNumber(vol, 'volume');
+        if (vol < 0 || vol > 1000) throw fail('INVALID_OPTIONS', '"volume" must be between 0 and 1000');
+        nonNegativeInt(op.fadeInMs ?? 0, 'fadeInMs');
+        nonNegativeInt(op.fadeOutMs ?? 0, 'fadeOutMs');
+        if (op.durationMs !== undefined) positiveInt(op.durationMs, 'durationMs');
+        if (op.keyframes !== undefined) {
+          if (!Array.isArray(op.keyframes)) throw fail('INVALID_OPTIONS', '"keyframes" must be an array');
+          op.keyframes.forEach((k, idx) => {
+            if (!k || typeof k !== 'object') throw fail('INVALID_OPTIONS', `keyframes[${idx}] must be an object`);
+            nonNegativeInt(k.timeMs, `keyframes[${idx}].timeMs`);
+            finiteNumber(k.volume, `keyframes[${idx}].volume`);
+            if (k.volume < 0 || k.volume > 1000) throw fail('INVALID_OPTIONS', `keyframes[${idx}].volume must be between 0 and 1000`);
+          });
+        }
+      } else if (op.type === 'add_image') {
+        mediaPaths.push(assertExistingAbsoluteFile(op.path, 'path'));
+        nonNegativeInt(op.startMs ?? 0, 'startMs');
+        positiveInt(op.durationMs ?? 3000, 'durationMs');
+        nonNegativeInt(op.fadeInMs ?? 0, 'fadeInMs');
+        nonNegativeInt(op.fadeOutMs ?? 0, 'fadeOutMs');
+      } else if (op.type === 'add_text') {
+        if (typeof op.text !== 'string' || !op.text.length) throw fail('INVALID_OPTIONS', '"text" must be a non-empty string');
+        nonNegativeInt(op.startMs ?? 0, 'startMs');
+        positiveInt(op.durationMs ?? 3000, 'durationMs');
+      } else if (op.type === 'update_text') {
+        if (typeof op.newText !== 'string' || !op.newText.length) throw fail('INVALID_OPTIONS', '"newText" must be a non-empty string');
+        this._assertExpectedStateHash(session, op.expectedStateHash);
+        const currentParsed = parseBlueprintDraft({
+          xml: workingXml,
+          idMap,
+          resourceMap,
+          selectionIndex,
+          draftInfoHash,
+          draftDir: session.draftDir,
+          sessionRevision: session.revision,
+        });
+        const matched = resolvePlainTextTarget(currentParsed, { target: op.target, expectedText: op.expectedText });
+        const updated = updatePlainTextInXml(workingXml, {
+          targetXmlId: matched.xmlId,
+          expectedText: op.expectedText,
+          newText: op.newText,
+        });
+        workingXml = updated.xml;
+        preResolvedUpdates.set(i, {
+          segId: matched.segId,
+          xmlId: matched.xmlId,
+          previousText: updated.previousText,
+          newText: op.newText,
+        });
+      } else {
+        throw fail('INVALID_OPERATIONS', `Unsupported batch operation type: ${String(op.type)}`);
+      }
+    }
+
+    // Phase 2: import all media resources in one batched call.
+    const resourceByPath = mediaPaths.length ? await this._importMediaResources(mediaPaths) : new Map();
+
+    // Phase 3: build final target_draft.xml starting from workingXml (which already has update_text applied).
+    const targetPath = join(session.workspaceDir, 'target_draft.xml');
+    let xml = workingXml;
     const mainFragments = [];
     const multiFragments = [];
     const opResults = [];
     const expectedRefs = [];
     const expectedTexts = [];
+    const expectedTextUpdates = [];
     let expectedCanvas = null;
 
-    for (const op of ops) {
-      if (op.type === 'set_canvas') {
-        positiveInt(op.width, 'width');
-        positiveInt(op.height, 'height');
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op.type === 'update_text') {
+        const info = preResolvedUpdates.get(i);
+        expectedTextUpdates.push(info);
+        opResults.push({
+          type: 'update_text',
+          segId: info.segId,
+          xmlId: info.xmlId,
+          previousText: info.previousText,
+          newText: info.newText,
+        });
+      } else if (op.type === 'set_canvas') {
         xml = xml.replace(/<draft\b([^>]*)>/, (_match, attrs) => {
           let next = attrs;
           if (/\bwidth="[^"]*"/.test(next)) next = next.replace(/\bwidth="[^"]*"/, `width="${op.width}"`);
@@ -835,7 +995,7 @@ export class DraftRuntimeClient {
         expectedCanvas = { width: op.width, height: op.height };
         opResults.push({ type: 'set_canvas', width: op.width, height: op.height });
       } else if (op.type === 'add_video') {
-        const absPath = assertExistingAbsoluteFile(op.path, 'path');
+        const absPath = resolve(op.path);
         const imported = resourceByPath.get(absPath);
         const startMs = op.materialStartMs ?? 0;
         const resolvedDurationMs = op.durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
@@ -847,26 +1007,13 @@ export class DraftRuntimeClient {
         expectedRefs.push({ tag: 'video', ref: imported.assetRef });
         opResults.push({ type: 'add_video', path: absPath, assetRef: imported.assetRef, materialStartMs: startMs, durationMs: resolvedDurationMs });
       } else if (op.type === 'add_audio') {
-        const absPath = assertExistingAbsoluteFile(op.path, 'path');
+        const absPath = resolve(op.path);
         const startMs = op.startMs ?? 0;
         const materialStartMs = op.materialStartMs ?? 0;
         const volume = op.volume ?? 100;
         const fadeInMs = op.fadeInMs ?? 0;
         const fadeOutMs = op.fadeOutMs ?? 0;
-        nonNegativeInt(startMs, 'startMs');
-        nonNegativeInt(materialStartMs, 'materialStartMs');
-        finiteNumber(volume, 'volume');
-        if (volume < 0 || volume > 1000) throw fail('INVALID_OPTIONS', '"volume" must be between 0 and 1000');
-        nonNegativeInt(fadeInMs, 'fadeInMs');
-        nonNegativeInt(fadeOutMs, 'fadeOutMs');
-        if (op.durationMs !== undefined) positiveInt(op.durationMs, 'durationMs');
-        const keyframes = Array.isArray(op.keyframes) ? op.keyframes.map((k, idx) => {
-          if (!k || typeof k !== 'object') throw fail('INVALID_OPTIONS', `keyframes[${idx}] must be an object`);
-          nonNegativeInt(k.timeMs, `keyframes[${idx}].timeMs`);
-          finiteNumber(k.volume, `keyframes[${idx}].volume`);
-          if (k.volume < 0 || k.volume > 1000) throw fail('INVALID_OPTIONS', `keyframes[${idx}].volume must be between 0 and 1000`);
-          return { timeMs: Math.round(k.timeMs), volume: Math.round(k.volume) };
-        }) : [];
+        const keyframes = Array.isArray(op.keyframes) ? op.keyframes.map((k) => ({ timeMs: Math.round(k.timeMs), volume: Math.round(k.volume) })) : [];
         const imported = resourceByPath.get(absPath);
         const resolvedDurationMs = op.durationMs ?? imported.durationMs ?? this._probeMediaDurationMs(absPath);
         if (!Number.isInteger(resolvedDurationMs) || resolvedDurationMs < 1) {
@@ -888,7 +1035,7 @@ export class DraftRuntimeClient {
         expectedRefs.push({ tag: 'audio', ref: imported.assetRef });
         opResults.push({ type: 'add_audio', path: absPath, assetRef: imported.assetRef, startMs, durationMs: clampedDurationMs, volume: Math.round(volume), keyframeCount: keyframes.length });
       } else if (op.type === 'add_image') {
-        const absPath = assertExistingAbsoluteFile(op.path, 'path');
+        const absPath = resolve(op.path);
         const startMs = op.startMs ?? 0;
         const durationMs = op.durationMs ?? 3000;
         const fadeInMs = op.fadeInMs ?? 0;
@@ -962,14 +1109,76 @@ export class DraftRuntimeClient {
         throw fail('DRAFT_READBACK_MISMATCH', `Batch apply missing text "${text}" in readback XML`);
       }
     }
+    if (expectedTextUpdates.length > 0) {
+      const readbackParsed = this.inspect();
+      for (const upd of expectedTextUpdates) {
+        const seg = readbackParsed.segments.find((s) => (upd.segId && s.segId === upd.segId) || s.xmlId === upd.xmlId);
+        if (!seg || seg.text !== upd.newText) {
+          throw fail('DRAFT_READBACK_MISMATCH', `Batch update_text did not persist "${upd.newText}" on target ${upd.segId || upd.xmlId}`, {
+            target: upd,
+            actualText: seg?.text ?? null,
+          });
+        }
+      }
+    }
 
+    const commitStats = { applyCount: 1, writeCount: 1 };
     return opResults.map((r) => ({
       ...r,
       revision: session.revision,
-      refVerified: true,
+      ...(r.type === 'update_text' ? { contentVerified: true } : { refVerified: true }),
+      commitStats,
       committedBytes: applied.committed.bytes,
       onDiskBytes: applied.committed.onDiskBytes,
     }));
+  }
+
+  /**
+   * In-place plain-text update of a single existing `<text>` segment.
+   * Uses the same target resolution and pure XML attribute replacement as
+   * `applyBatch`, performing 1 applyBlueprintTarget + 1 draft/writeFile.
+   */
+  async updateText({ target, expectedText, newText, expectedStateHash } = {}) {
+    if (typeof newText !== 'string' || !newText.length) {
+      throw fail('INVALID_OPTIONS', '"newText" must be a non-empty string');
+    }
+    if (expectedText !== undefined && typeof expectedText !== 'string') {
+      throw fail('INVALID_OPTIONS', '"expectedText" must be a string when provided');
+    }
+    const session = await this._ensureWorkspaceFresh();
+    this._assertExpectedStateHash(session, expectedStateHash);
+    const parsedBefore = this.inspect();
+    const matched = resolvePlainTextTarget(parsedBefore, { target, expectedText });
+    const baseXml = this.readXml();
+    const updated = updatePlainTextInXml(baseXml, {
+      targetXmlId: matched.xmlId,
+      expectedText,
+      newText,
+    });
+    const targetPath = join(session.workspaceDir, 'target_draft.xml');
+    writeFileSync(targetPath, updated.xml, 'utf8');
+    const applied = await this._applyStagedEdit();
+    const parsedAfter = this.inspect();
+    const verifiedSeg = parsedAfter.segments.find((s) => (matched.segId && s.segId === matched.segId) || s.xmlId === matched.xmlId);
+    if (!verifiedSeg || verifiedSeg.text !== newText) {
+      throw fail('DRAFT_READBACK_MISMATCH', `update_text succeeded but target ${matched.segId || matched.xmlId} does not contain "${newText}" on readback`, {
+        target,
+        expectedNewText: newText,
+        actualText: verifiedSeg?.text ?? null,
+      });
+    }
+    return {
+      type: 'update_text',
+      segId: verifiedSeg.segId ?? matched.segId,
+      xmlId: verifiedSeg.xmlId ?? matched.xmlId,
+      previousText: updated.previousText,
+      newText,
+      revision: session.revision,
+      contentVerified: true,
+      commitStats: { applyCount: 1, writeCount: 1 },
+      committedBytes: applied.committed.bytes,
+      onDiskBytes: applied.committed.onDiskBytes,
+    };
   }
 
   async addVideo({ path, materialStartMs, durationMs } = {}) {

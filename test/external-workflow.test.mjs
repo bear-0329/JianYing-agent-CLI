@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
+  inspectDraft,
   validateOperations,
   normalizeExportOptions,
   resolveDraftDirectory,
@@ -384,4 +385,92 @@ test('editDraftDirect falls back to sequential mode on empty draft with no add_v
   });
   assert.equal(result.operations.length, 3);
   assert.deepEqual(calls, ['start', 'openDraft', 'setCanvasSize', 'addImage', 'addText', 'close']);
+});
+
+test('inspectDraft performs read-only inspection without opening UI and validateOperations accepts update_text', async () => {
+  const root = tempDir('jyj-wf-drafts-');
+  const draftDir = makeDraft(root, 'Inspect Draft');
+  const ops = validateOperations([
+    { type: 'update_text', target: { segId: 'SEG-T2' }, expectedText: '山城', newText: '江边', expectedStateHash: 'abc123' },
+  ]);
+  assert.equal(ops[0].type, 'update_text');
+  assert.deepEqual(ops[0].target, { segId: 'SEG-T2' });
+
+  for (const bad of [
+    [{ type: 'update_text', target: {}, newText: 'x' }],
+    [{ type: 'update_text', target: { segId: 'S1', unknown: '1' }, newText: 'x' }],
+    [{ type: 'update_text', target: { segId: 'S1' }, newText: '' }],
+  ]) {
+    assert.throws(() => validateOperations(bad), (e) => e instanceof BlueprintKitError && e.code === 'INVALID_OPERATIONS');
+  }
+
+  const bridge = new FakeBridge({ openProjectId: 'other-proj' });
+  let closed = false;
+  const runtimeFactory = () => ({
+    async start() {},
+    async inspectDraft({ draftDir: d }) {
+      return { draftDir: d, counts: { total: 2, video: 1, text: 1 }, segments: [] };
+    },
+    async close() { closed = true; },
+  });
+  const res = await inspectDraft({ draftDir, bridge, runtimeFactory });
+  assert.equal(res.draftDir, draftDir);
+  assert.equal(res.counts.total, 2);
+  assert.equal(closed, true);
+  assert.equal(bridge.calls.length, 0);
+});
+
+test('editDraftDirect routes 1-4 ops with update_text without miscounting it as add_text', async () => {
+  const { video, image } = makeAssets();
+  const root = tempDir('jyj-wf-drafts-');
+  const draftDir = makeDraft(root, 'Update Batch Draft');
+  const bridge = new FakeBridge({ openProjectId: 'other-proj' });
+
+  // 1-op sequential route
+  const seqCalls = [];
+  const seqFactory = () => ({
+    async start() {},
+    async openDraft() {},
+    getSessionInfo() { return { sessionId: 's1', draftRef: 'local://d', workspaceDir: '/tmp/ws', revision: 1, segmentCount: 6 }; },
+    async updateText(args) { seqCalls.push(['updateText', args]); return { type: 'update_text', newText: args.newText }; },
+    readXml() { return '<draft></draft>'; },
+    async close() {},
+  });
+  const r1 = await editDraftDirect({
+    projectId: 'p1',
+    draftDir,
+    operations: [{ type: 'update_text', target: { segId: 'SEG-T2' }, expectedText: '山城', newText: '江边' }],
+    bridge,
+    runtimeFactory: seqFactory,
+  });
+  assert.equal(r1.summary.counts.update_text, 1);
+  assert.equal(r1.summary.counts.add_text, 0);
+  assert.equal(seqCalls.length, 1);
+
+  // 3-op batch route
+  const batchCalls = [];
+  const batchFactory = () => ({
+    async start() {},
+    async openDraft() {},
+    getSessionInfo() { return { sessionId: 's2', draftRef: 'local://d', workspaceDir: '/tmp/ws', revision: 2, segmentCount: 6 }; },
+    async applyBatch(ops) { batchCalls.push(ops.map((o) => o.type)); return ops.map((o) => ({ type: o.type })); },
+    readXml() { return '<draft></draft>'; },
+    async close() {},
+  });
+  const r3 = await editDraftDirect({
+    projectId: 'p1',
+    draftDir,
+    operations: [
+      { type: 'update_text', target: { segId: 'SEG-T2' }, expectedText: '山城', newText: '江边' },
+      { type: 'add_video', path: video },
+      { type: 'add_image', path: image },
+    ],
+    bridge,
+    runtimeFactory: batchFactory,
+  });
+  assert.deepEqual(batchCalls, [['update_text', 'add_video', 'add_image']]);
+  assert.equal(r3.summary.counts.update_text, 1);
+  assert.equal(r3.summary.counts.add_text, 0);
+  assert.equal(r3.summary.counts.add_video, 1);
+  assert.equal(r3.summary.counts.add_image, 1);
 });

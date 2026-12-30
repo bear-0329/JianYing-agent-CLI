@@ -172,8 +172,8 @@ test('tools/list exposes exactly the five stable real-draft NativeBridge tools w
   assert.equal(byName.jianying_edit_task.inputSchema.properties.prompt, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.channel, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.type, 'array');
-  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 5);
-  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), ['set_canvas', 'add_video', 'add_audio', 'add_image', 'add_text']);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 6);
+  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), ['set_canvas', 'add_video', 'add_audio', 'add_image', 'add_text', 'update_text']);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.every((o) => o.additionalProperties === false), true);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.openAfter.type, 'boolean');
   assert.deepEqual(byName.jianying_export.inputSchema.required, ['projectId', 'directory']);
@@ -491,4 +491,50 @@ test('stdio child process: stdout contains only valid JSON-RPC 2.0 messages and 
   assert.equal(byId['4'].result.isError, true);
   assert.equal(parseText(byId['4'].result).code, 'INVALID_ARGUMENTS');
   assert.equal(byId['5'].error.code, -32602);
+});
+
+test('tools/call jianying_edit_task validates and forwards update_text to runtime', async () => {
+  const fx = makeTempDraftFixture();
+  const client = new FakeClient({}, { draftsRoot: fx.root, projects: [{ project_id: 'proj-1', draft_name: fx.name }] });
+  const runtimeCalls = [];
+  const runtimeFactory = () => ({
+    async start() {},
+    async openDraft() {},
+    getSessionInfo() { return { sessionId: 've-1', draftRef: 'local://d', workspaceDir: '/tmp/ws', revision: 1, segmentCount: 6 }; },
+    async updateText(args) { runtimeCalls.push(args); return { type: 'update_text', segId: args.target.segId, newText: args.newText, contentVerified: true }; },
+    readXml() { return '<draft></draft>'; },
+    async close() {},
+  });
+  const handle = createMcpHandler({ client, runtimeFactory, workflowOptions: { draftsRoot: fx.root } });
+
+  const bad = await handle({
+    jsonrpc: '2.0',
+    id: 301,
+    method: 'tools/call',
+    params: { name: 'jianying_edit_task', arguments: { projectId: 'proj-1', operations: [{ type: 'update_text', target: {}, newText: '江边' }] } },
+  });
+  assert.equal(bad.result.isError, true);
+  assert.equal(parseText(bad.result).code, 'INVALID_ARGUMENTS');
+  assert.equal(runtimeCalls.length, 0);
+
+  const ok = await handle({
+    jsonrpc: '2.0',
+    id: 302,
+    method: 'tools/call',
+    params: {
+      name: 'jianying_edit_task',
+      arguments: {
+        projectId: 'proj-1',
+        openAfter: false,
+        operations: [{ type: 'update_text', target: { segId: 'SEG-T2' }, expectedText: '山城', newText: '江边', expectedStateHash: 'h1' }],
+      },
+    },
+  });
+  assert.equal(ok.result.isError, undefined);
+  const body = parseText(ok.result);
+  assert.equal(body.ok, true);
+  assert.equal(body.edit.summary.counts.update_text, 1);
+  assert.equal(body.edit.summary.counts.add_text, 0);
+  assert.equal(runtimeCalls[0].target.segId, 'SEG-T2');
+  assert.equal(runtimeCalls[0].newText, '江边');
 });

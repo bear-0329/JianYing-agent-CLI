@@ -77,6 +77,7 @@ const OPERATION_KEYS = {
   add_audio: ['type', 'path', 'startMs', 'durationMs', 'materialStartMs', 'volume', 'fadeInMs', 'fadeOutMs', 'keyframes'],
   add_image: ['type', 'path', 'startMs', 'durationMs', 'fadeInMs', 'fadeOutMs'],
   add_text: ['type', 'text', 'startMs', 'durationMs', 'size', 'color', 'bold', 'x', 'y', 'scale', 'rotation'],
+  update_text: ['type', 'target', 'expectedText', 'newText', 'expectedStateHash'],
 };
 
 function checkOperationKeys(op, index, type) {
@@ -171,6 +172,45 @@ export function validateOperations(operations) {
         ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
         ...(raw.fadeInMs !== undefined ? { fadeInMs: raw.fadeInMs } : {}),
         ...(raw.fadeOutMs !== undefined ? { fadeOutMs: raw.fadeOutMs } : {}),
+      };
+    }
+    if (type === 'update_text') {
+      const target = raw.target;
+      if (!target || typeof target !== 'object' || Array.isArray(target)) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].target must be an object`);
+      }
+      const allowedTargetKeys = ['segId', 'xmlId', 'text'];
+      const unknownTargetKeys = Object.keys(target).filter((k) => !allowedTargetKeys.includes(k));
+      if (unknownTargetKeys.length) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].target has unknown field(s): ${unknownTargetKeys.join(', ')}`);
+      }
+      const normalizedTarget = {};
+      for (const key of allowedTargetKeys) {
+        if (target[key] !== undefined) {
+          if (typeof target[key] !== 'string' || !target[key].trim()) {
+            throw fail('INVALID_OPERATIONS', `operations[${index}].target.${key} must be a non-empty string`);
+          }
+          normalizedTarget[key] = target[key];
+        }
+      }
+      if (!Object.keys(normalizedTarget).length) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].target must specify at least one of: segId, xmlId, text`);
+      }
+      if (typeof raw.newText !== 'string' || !raw.newText.length) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].newText must be a non-empty string`);
+      }
+      if (raw.expectedText !== undefined && typeof raw.expectedText !== 'string') {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].expectedText must be a string when provided`);
+      }
+      if (raw.expectedStateHash !== undefined && (typeof raw.expectedStateHash !== 'string' || !raw.expectedStateHash.trim())) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].expectedStateHash must be a non-empty string when provided`);
+      }
+      return {
+        type,
+        target: normalizedTarget,
+        newText: raw.newText,
+        ...(raw.expectedText !== undefined ? { expectedText: raw.expectedText } : {}),
+        ...(raw.expectedStateHash !== undefined ? { expectedStateHash: raw.expectedStateHash } : {}),
       };
     }
     // add_text
@@ -313,9 +353,17 @@ export async function editDraftDirect({
         ...(op.fadeInMs !== undefined ? { fadeInMs: op.fadeInMs } : {}),
         ...(op.fadeOutMs !== undefined ? { fadeOutMs: op.fadeOutMs } : {}),
       });
-      else {
+      else if (op.type === 'update_text') result = await runtime.updateText({
+        target: op.target,
+        newText: op.newText,
+        ...(op.expectedText !== undefined ? { expectedText: op.expectedText } : {}),
+        ...(op.expectedStateHash !== undefined ? { expectedStateHash: op.expectedStateHash } : {}),
+      });
+      else if (op.type === 'add_text') {
         const { type: _type, ...textOptions } = op;
         result = await runtime.addText(textOptions);
+      } else {
+        throw fail('INVALID_OPERATIONS', `Unsupported operation type: ${String(op.type)}`);
       }
       counts[op.type] = (counts[op.type] ?? 0) + 1;
       results.push({ index: i, type: op.type, ...result });
@@ -399,3 +447,49 @@ export async function runDirectCreateEditAndExport({
     elapsedMs: Date.now() - started,
   };
 }
+
+/**
+ * Read-only inspection of a closed JianYing draft via the standalone
+ * DraftRuntimeClient. Never calls openDraft (UI), applyBlueprintTarget, or
+ * draft/writeFile.
+ */
+export async function inspectDraft({
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  let dir;
+  if (draftDir !== undefined) {
+    dir = assertDraftDirectory(draftDir);
+  } else {
+    dir = await resolveDraftDirectory({
+      projectId: projectId ?? undefined,
+      draftName,
+      draftsRoot: draftsRoot ?? defaultDraftsRoot(),
+      bridge,
+    });
+  }
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({
+    ...runtimeOptions,
+    ...(workspaceDir ? { workspaceDir } : {}),
+  });
+  try {
+    if (runtime.start) await runtime.start();
+    if (typeof runtime.inspectDraft === 'function') {
+      return await runtime.inspectDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}), projectId });
+    }
+    await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+    if (typeof runtime.inspect === 'function') return runtime.inspect({ projectId });
+    throw fail('DRAFT_RUNTIME_UNSUPPORTED', 'Runtime does not implement inspectDraft()');
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+  }
+}
+
+export { inspectDraft as inspectDraftDirect };
