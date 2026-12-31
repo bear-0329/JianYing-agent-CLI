@@ -362,10 +362,23 @@ export async function restoreArchive({
           });
         }
       }
+      const parseAbsCoord = (rawVal, pctVal) => {
+        if (typeof rawVal === 'number' && Number.isFinite(rawVal)) return rawVal;
+        if (typeof rawVal === 'string' && rawVal.trim() !== '' && Number.isFinite(Number(rawVal))) return Number(rawVal);
+        if (typeof pctVal === 'string') {
+          const m = /^(-?\d+(?:\.\d+)?)%$/.exec(pctVal.trim());
+          if (m) return Number((Number(m[1]) / 50).toFixed(6));
+        }
+        return undefined;
+      };
       const multiTexts = (spec.segments || []).filter((s) => s.container === 'multi' && s.type === 'text');
       for (const t of multiTexts) {
         const sub0 = t.subs?.[0] || {};
         const tr = t.transform || {};
+        const absX = parseAbsCoord(tr.x, tr.offset_x);
+        const absY = parseAbsCoord(tr.y, tr.offset_y);
+        const scaleVal = typeof tr.scale === 'number' ? tr.scale : (typeof tr.scale === 'string' && tr.scale.trim() !== '' && Number.isFinite(Number(tr.scale)) ? Number(tr.scale) : undefined);
+        const rotVal = typeof tr.rotation === 'number' ? tr.rotation : (typeof tr.rotation === 'string' && tr.rotation.trim() !== '' && Number.isFinite(Number(tr.rotation)) ? Number(tr.rotation) : undefined);
         ops.push({
           type: 'add_text',
           text: t.text ?? '',
@@ -374,10 +387,10 @@ export async function restoreArchive({
           ...(sub0.size ? { size: sub0.size } : {}),
           ...(sub0.color ? { color: sub0.color } : {}),
           ...(sub0.bold !== null && sub0.bold !== undefined ? { bold: Boolean(sub0.bold) } : {}),
-          ...(typeof tr.x === 'number' ? { x: tr.x } : {}),
-          ...(typeof tr.y === 'number' ? { y: tr.y } : {}),
-          ...(typeof tr.scale === 'number' ? { scale: tr.scale } : {}),
-          ...(typeof tr.rotation === 'number' ? { rotation: tr.rotation } : {}),
+          ...(absX !== undefined ? { x: absX } : {}),
+          ...(absY !== undefined ? { y: absY } : {}),
+          ...(scaleVal !== undefined ? { scale: scaleVal } : {}),
+          ...(rotVal !== undefined ? { rotation: rotVal } : {}),
         });
       }
       // Execute base ops in batches of <= 20 to avoid overwhelming native command runner
