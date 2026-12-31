@@ -203,7 +203,7 @@ jianying-blueprint-kit status --ref local://my-draft
 ## MCP Server（`jianying-mcp`，stdio JSON-RPC 2.0）
 
 - 入口：`src/mcp.mjs`（package `bin.jianying-mcp`、`exports["./mcp"]`），零第三方依赖；`stdin` 一行一条 JSON-RPC 2.0，`stdout` 只输出合法 JSON-RPC 消息，调试日志仅在 `JIANYING_MCP_DEBUG=1` 时写 `stderr`。
-- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；暴露 **11 个真实草稿工具**（原有 6 工具 + R3 5 工具，**不暴露** BlueprintKit / shadow 工具）：
+- 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；暴露 **17 个真实草稿工具**（原有 6 工具 + R3 5 工具 + R6 6 工具，**不暴露** BlueprintKit / shadow 工具）：
   1. `jianying_create_draft`（必填 `name`；可选 `draftId`、`timeoutMs`）——新建空草稿，不打开、不调用内置 Agent
   2. `jianying_inspect_draft`（必填 `projectId`；可选 `onlySubtitles`、`startMs`、`endMs`、`offset`、`limit`）——**只读查询**草稿画布、时长、素材、片段（含 `segId`/`xmlId`/文案与 `counts.subtitle`）及主草稿内容摘要 `stateHash`；零写入、不切换 UI
   3. `jianying_get_preview_state`（可选 `projectId`；返回 `preview.durationUs`）
@@ -215,7 +215,13 @@ jianying-blueprint-kit status --ref local://my-draft
   9. `jianying_plan_relink`（必填 `projectId`、`searchRoots`）——**只读规划**已移动素材的字节一致候选与受影响 `segIds`（`dryRun:true`）
   10. `jianying_relink_material`（必填 `projectId`、`targetSegIds`、`newFilePath`、`expectedNewSha256`、`expectedStateHash`；可选 `oldAssetRefs`/`searchRoots`/`openAfter` 默认 `false`）——**原生改绑写入**（剪映 12.1 替换 `ref` 时会为改绑片段分配新 UUID `segId`，返回 `oldSegId`/`newSegId`/`segIdReassigned`）
   11. `jianying_search_native_resources`（必填 `type`、`keyword`；可选 `limit` 1–20 默认 5）——**无状态只读检索**原生资源库（自动脱敏签名 URL，显式标注 `fallbackSuspected`）
-- `operations` schema：`array`（外层 1–200 项），每项为 `oneOf` 共 **12 类**：`set_canvas` / `add_video` / `add_audio` / `add_image` / `add_text` / `update_text` / `import_subtitles` / `update_subtitle` / `shift_subtitles` / `delete_subtitles` / `replace_subtitles` / `set_subtitle_style`；所有 `additionalProperties:false`。
+  12. `jianying_plan_archive`（必填 `projectId` 或 `draftDir`；可选 `mode`、`destParentDir`）——**只读归档预演**（4 层依赖、去重与空间预算）
+  13. `jianying_create_archive`（必填 `destParentDir`、`expectedStateHash` 与工程定位）——**原子目录归档**（目标草稿须关闭）
+  14. `jianying_verify_archive`（必填 `archiveDir`）——**纯离线校验**（零桥接依赖，核查 `COMPLETE`/SHA-256/软链/穿越）
+  15. `jianying_plan_restore`（必填 `archiveDir`、`newProjectName`、`managedMediaDir`）——**只读恢复预演**与冲突检查
+  16. `jianying_restore_archive`（必填 `archiveDir`、`newProjectName`、`managedMediaDir`；可选 `requestId`/`expectedManifestSha256`）——**幂等 5 阶段恢复/续作**并审计无旧路径泄漏
+  17. `jianying_compare_archive`（必填 `leftArchiveDir`、`rightArchiveDir`）——**语义差异对比**
+- `operations` schema：`array`（外层 1–200 项），共 **24 类操作**（基础 6 + 字幕 6 + 转场 3 + 调色滤镜特效 9）；所有 `additionalProperties:false`。
 - **串行复查要求**：在同一 MCP stdio 会话中先调用 `jianying_edit_task` 后调用 `jianying_inspect_draft` 复查时，必须等待编辑请求返回响应后再发送查询请求，避免并发流水线读到落盘前的旧状态。
 - 成功返回 `content[0].text` 为 `{"ok":true,...}` JSON；参数校验失败或 `BlueprintKitError` 返回 `{"isError":true,"content":[{"type":"text","text":"{\"ok\":false,\"code\":\"...\",\"message\":\"...\"}"}]}`，MCP 进程不崩溃；参数校验错误码 `INVALID_ARGUMENTS`，运行时业务错误保留原码（如 `DRAFT_IS_OPEN_IN_EDITOR`、`EMPTY_TIMELINE`、`DRAFT_COMMAND_FAILED`）。
 - 接入 Cursor / Claude Desktop：`npm install -g .` 后把 `which jianying-mcp` 绝对路径填入 `mcpServers.<name>.command`，`args: []`；或 `command:"/abs/node", args:["/abs/repo/src/mcp.mjs"]`；建议显式 `env.JIANYING_NATIVE_BRIDGE_DISCOVERY`。示例见 `README.md`。
@@ -223,7 +229,7 @@ jianying-blueprint-kit status --ref local://my-draft
 ## 实测验收与测试
 
 ```bash
-npm test   # node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/material-r3.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs → 103 项全通过
+npm test   # 131 项全通过（含 R6-0 守卫与 R6 归档/校验/恢复/对比测试）
 ```
 
 - 单元测试用 fake Unix socket gateway、fake runtime、fake bridge 与 fake fetch，无需剪映运行。

@@ -382,8 +382,7 @@ const readback = await kit.readNative('local://my-draft');
 ## 测试
 
 ```bash
-npm test   # node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/material-r3.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs
-# 103 项全部通过（无需启动剪映）
+npm test   # 131 项全部通过（无需启动剪映，含 R6-0 守卫与 R6 归档/校验/恢复/对比测试）
 ```
 
 - `test/blueprint-kit.test.mjs`（26 项）：`FakeExecutor` 模拟 `lyra-cli` 信封 + fake fetch 模拟原生桥 HTTP，覆盖 `BlueprintKit`、`NativeBridgeClient` 基础/旧内置 Agent 方法、`startExport`、空时间线拦截等。
@@ -401,7 +400,12 @@ src/native-bridge.mjs          原生桥：建草稿、打开/切换、preview�
 src/blueprint-kit.mjs          蓝图状态机、XML / Selection 片段构造与护栏（shadow 辅助层）
 src/index.mjs                  包统一导出入口
 src/cli.mjs                    命令行薄外皮（直接编辑主命令；不再接受 --prompt）
-src/mcp.mjs                    标准 MCP stdio Server（jianying-mcp；6 个真实草稿工具；零依赖）
+src/archive-plan.mjs           R6-A 只读 4 层依赖分析、多时间线与空间预算、rebuild-spec 生成
+src/archive-store.mjs          R6-B 原子目录归档写入（内容去重、SHA-256 流式校验、COMPLETE 封口）
+src/archive-verify.mjs         R6-B 纯离线归档完整性/防穿越/防软链校验（零桥接依赖）
+src/archive-restore.mjs        R6-C/D 幂等 5 阶段恢复与续作（主轨播种、offset_% 解码、独立性审计）
+src/archive-compare.mjs        R6-D/F 归档版本（V1/V2）与源/恢复工程语义差异对比
+src/mcp.mjs                    标准 MCP stdio Server（jianying-mcp；17 个真实草稿工具；24 类编辑操作；零依赖）
 src/errors.mjs                 BlueprintKitError 定义
 test/blueprint-kit.test.mjs    26 项内核单元测试（NativeBridgeClient / BlueprintKit）
 test/draft-runtime.test.mjs    8 项直接运行时/网关/客户端测试
