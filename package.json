@@ -9,7 +9,7 @@
     "jianying-mcp": "src/mcp.mjs"
   },
   "scripts": {
-    "test": "node --test test/draft-xml.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs"
+    "test": "node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs"
   },
   "engines": {
     "node": ">=18.17.0"
@@ -20,6 +20,8 @@
     "./native-bridge": "./src/native-bridge.mjs",
     "./draft-runtime": "./src/draft-runtime.mjs",
     "./draft-xml": "./src/draft-xml.mjs",
+    "./subtitle-srt": "./src/subtitle-srt.mjs",
+    "./subtitle-xml": "./src/subtitle-xml.mjs",
     "./external-workflow": "./src/external-workflow.mjs",
     "./mcp": "./src/mcp.mjs"
   },

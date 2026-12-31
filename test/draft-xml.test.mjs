@@ -85,8 +85,10 @@ test('parseBlueprintDraft distinguishes shared resource usages, derived main tim
     resourceMap: SAMPLE_RESOURCE_MAP,
   });
   assert.equal(parsed.counts.video, 2);
-  assert.equal(parsed.counts.other, 2);
+  assert.equal(parsed.counts.subtitle, 1);
+  assert.equal(parsed.counts.other, 1);
   assert.equal(parsed.timing.durationMs, 6000);
+  assert.equal(parsed.timing.mainDurationMs, 6000);
   const v1 = parsed.segments.find((s) => s.xmlId === 'v1');
   const v2 = parsed.segments.find((s) => s.xmlId === 'v2');
   assert.equal(v1.startMs, 0);
@@ -103,7 +105,9 @@ test('parseBlueprintDraft distinguishes shared resource usages, derived main tim
 
   const subSeg = parsed.segments.find((s) => s.xmlId === 'sub1');
   assert.equal(subSeg.editablePlainText, false);
-  assert.ok(subSeg.unknown.some((u) => u.field === 'segmentType'));
+  assert.equal(subSeg.editablePlainSubtitle, true);
+  const ccSeg = parsed.segments.find((s) => s.xmlId === 'cc1');
+  assert.ok(ccSeg.unknown.some((u) => u.field === 'segmentType'));
 });
 
 test('resolvePlainTextTarget disambiguates duplicate texts via segId and rejects ambiguous/unsupported targets', () => {

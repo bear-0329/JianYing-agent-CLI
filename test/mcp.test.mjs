@@ -169,16 +169,20 @@ test('tools/list exposes exactly the six stable real-draft tools with complete s
   }
   assert.deepEqual(byName.jianying_create_draft.inputSchema.required, ['name']);
   assert.deepEqual(byName.jianying_inspect_draft.inputSchema.required, ['projectId']);
-  assert.deepEqual(Object.keys(byName.jianying_inspect_draft.inputSchema.properties), ['projectId']);
+  assert.deepEqual(Object.keys(byName.jianying_inspect_draft.inputSchema.properties), ['projectId', 'onlySubtitles', 'startMs', 'endMs', 'offset', 'limit']);
   assert.equal(byName.jianying_get_preview_state.inputSchema.required, undefined);
   assert.deepEqual(byName.jianying_edit_task.inputSchema.required, ['projectId', 'operations']);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.prompt, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.channel, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.type, 'array');
-  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 6);
-  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), ['set_canvas', 'add_video', 'add_audio', 'add_image', 'add_text', 'update_text']);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 12);
+  assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), [
+    'set_canvas', 'add_video', 'add_audio', 'add_image', 'add_text', 'update_text',
+    'import_subtitles', 'update_subtitle', 'shift_subtitles', 'delete_subtitles', 'replace_subtitles', 'set_subtitle_style',
+  ]);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.every((o) => o.additionalProperties === false), true);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.openAfter.type, 'boolean');
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.dryRun.type, 'boolean');
   assert.deepEqual(byName.jianying_export.inputSchema.required, ['projectId', 'directory']);
   assert.deepEqual(byName.jianying_export.inputSchema.properties.resolution.enum, EXPORT_RESOLUTIONS);
   assert.deepEqual(byName.jianying_export.inputSchema.properties.format.enum, EXPORT_FORMATS);
@@ -649,4 +653,127 @@ test('R1.1b-C: MCP surfaces mirror warnings on success and preserves persisted=u
   assert.equal(errBody.requestId, 'req-timeout-2');
   assert.equal(errBody.commitStats.writeAttempts, 1);
   assert.equal(errBody.commitStats.writeSucceeded, 0);
+
+  // 3) Explicit write rejection preserves stage from trace, persisted=false, and requestId
+  const rejectHandle = createMcpHandler({
+    client,
+    workflowOptions: { draftsRoot: fx.root },
+    runtimeFactory: () => ({
+      async start() {},
+      async openDraft() {},
+      getSessionInfo() { return { sessionId: 's3', draftRef: 'local://d', workspaceDir: '/tmp/ws', revision: 1, segmentCount: 1 }; },
+      async addText() {
+        throw new BlueprintKitError('DRAFT_RUNTIME_REQUEST_REJECTED', 'draft/writeFile rejected snapshot write', {
+          persisted: false,
+          stage: 'write_canonical',
+          trace: { requestId: 'req-reject-3', stage: 'write_canonical', applyAttempts: 1, applySucceeded: 1, writeAttempts: 1, writeSucceeded: 0, mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: false },
+        });
+      },
+      async close() {},
+    }),
+  });
+  const rejRes = await rejectHandle({
+    jsonrpc: '2.0', id: 503, method: 'tools/call',
+    params: { name: 'jianying_edit_task', arguments: { projectId: 'proj-1', openAfter: false, operations: [{ type: 'add_text', text: 'hi' }] } },
+  });
+  assert.equal(rejRes.result.isError, true);
+  const rejBody = parseText(rejRes.result);
+  assert.equal(rejBody.code, 'DRAFT_RUNTIME_REQUEST_REJECTED');
+  assert.equal(rejBody.persisted, false);
+  assert.equal(rejBody.stage, 'write_canonical');
+  assert.equal(rejBody.requestId, 'req-reject-3');
+  assert.equal(rejBody.commitStats.writeAttempts, 1);
+  assert.equal(rejBody.commitStats.writeSucceeded, 0);
+});
+
+test('R2 MCP: jianying_inspect_draft forwards pagination/filter args and jianying_edit_task supports dryRun preflight & subtitle ops', async () => {
+  const fx = makeTempDraftFixture();
+  const client = new FakeClient({}, { draftsRoot: fx.root, projects: [{ project_id: 'proj-1', draft_name: fx.name }] });
+  const inspectCalls = [];
+  const preflightCalls = [];
+  const batchCalls = [];
+  const runtimeFactory = () => ({
+    async start() {},
+    async openDraft() {},
+    async inspectDraft(args) {
+      inspectCalls.push(args);
+      return {
+        projectId: args.projectId,
+        counts: { total: 6, video: 1, subtitle: 5, text: 0, image: 0, audio: 0, other: 0 },
+        pagination: { totalMatched: 5, offset: args.offset ?? 0, limit: args.limit ?? 5, returned: 2, hasMore: true },
+        segments: [{ type: 'subtitle', segId: 'SUB-1', text: 'A' }, { type: 'subtitle', segId: 'SUB-2', text: 'B' }],
+        state: { stateHash: 'hash-sub' },
+      };
+    },
+    preflightOperations(ops) {
+      preflightCalls.push(ops);
+      return { dryRun: true, ok: true, stateHash: 'hash-sub', summary: { addedCount: 2, updatedCount: 0, deletedCount: 0, unchangedCount: 0 }, perOpPlans: [] };
+    },
+    getSessionInfo() { return { sessionId: 've-sub', draftRef: 'local://d', workspaceDir: '/tmp/ws', revision: 1, segmentCount: 3 }; },
+    inspect() {
+      return {
+        counts: { total: 1, video: 1, subtitle: 0, text: 0, image: 0, audio: 0, other: 0 },
+        timing: { mainDurationMs: 12000, durationMs: 12000 },
+        state: { stateHash: 'hash-sub', verifiable: true },
+        segments: [{ type: 'video', segId: 'V1', xmlId: 'v1', startMs: 0, endMs: 12000, durationMs: 12000 }],
+      };
+    },
+    async applyBatch(ops) {
+      batchCalls.push(ops);
+      return [{ type: 'import_subtitles', addedCount: 2, commitStats: { applyAttempts: 1, applySucceeded: 1, writeAttempts: 1, writeSucceeded: 1, mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: true } }];
+    },
+    readXml() { return '<draft></draft>'; },
+    async close() {},
+  });
+  const handle = createMcpHandler({ client, runtimeFactory, workflowOptions: { draftsRoot: fx.root } });
+
+  // 1) Filtered/paginated inspect
+  const inspRes = await handle({
+    jsonrpc: '2.0', id: 601, method: 'tools/call',
+    params: { name: 'jianying_inspect_draft', arguments: { projectId: 'proj-1', onlySubtitles: true, startMs: 0, endMs: 10000, offset: 0, limit: 2 } },
+  });
+  assert.equal(inspRes.result.isError, undefined);
+  const inspBody = parseText(inspRes.result);
+  assert.equal(inspBody.ok, true);
+  assert.equal(inspBody.pagination.hasMore, true);
+  assert.equal(inspectCalls[0].onlySubtitles, true);
+  assert.equal(inspectCalls[0].limit, 2);
+
+  // 2) dryRun: true runs read-only preflight with zero writes and never opens UI
+  const dryRes = await handle({
+    jsonrpc: '2.0', id: 602, method: 'tools/call',
+    params: {
+      name: 'jianying_edit_task',
+      arguments: {
+        projectId: 'proj-1',
+        dryRun: true,
+        operations: [{ type: 'import_subtitles', srtText: '1\n00:00:00,500 --> 00:00:01,500\n山城\n' }],
+      },
+    },
+  });
+  assert.equal(dryRes.result.isError, undefined);
+  const dryBody = parseText(dryRes.result);
+  assert.equal(dryBody.ok, true);
+  assert.equal(dryBody.dryRun, true);
+  assert.equal(preflightCalls.length, 1);
+  assert.equal(batchCalls.length, 0);
+  assert.equal(client.calls.some((c) => c.method === 'openDraft'), false);
+
+  // 3) Real import_subtitles through MCP routes to applyBatch
+  const impRes = await handle({
+    jsonrpc: '2.0', id: 603, method: 'tools/call',
+    params: {
+      name: 'jianying_edit_task',
+      arguments: {
+        projectId: 'proj-1',
+        openAfter: false,
+        operations: [{ type: 'import_subtitles', cues: [{ startMs: 500, endMs: 1500, text: '山城' }, { startMs: 2000, endMs: 3000, text: '灯亮了' }] }],
+      },
+    },
+  });
+  assert.equal(impRes.result.isError, undefined);
+  const impBody = parseText(impRes.result);
+  assert.equal(impBody.ok, true);
+  assert.equal(impBody.edit.summary.counts.import_subtitles, 1);
+  assert.equal(batchCalls.length, 1);
 });

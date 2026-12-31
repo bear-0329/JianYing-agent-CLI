@@ -171,7 +171,7 @@ export function parseBlueprintDraft({
   const width = parseFiniteNum(draftEl.attrs.width);
   const height = parseFiniteNum(draftEl.attrs.height);
   const segments = [];
-  const counts = { video: 0, image: 0, audio: 0, text: 0, other: 0 };
+  const counts = { video: 0, image: 0, audio: 0, text: 0, subtitle: 0, other: 0 };
   const resourceUsages = new Map();
   const unknownNodes = [];
 
@@ -197,6 +197,8 @@ export function parseBlueprintDraft({
       const transformEl = node.children.find((c) => c.tag === 'transform') || null;
       const contentEl = node.children.find((c) => c.tag === 'content') || null;
       const templateEl = node.children.find((c) => c.tag === 'template') || null;
+      const keywordEls = node.children.filter((c) => c.tag === 'keyword');
+      const bgEl = node.children.find((c) => c.tag === 'text_background') || null;
       const fadeEl = node.children.find((c) => c.tag === 'fade') || null;
       const keyframesEl = node.children.find((c) => c.tag === 'keyframes') || null;
 
@@ -243,12 +245,12 @@ export function parseBlueprintDraft({
 
       if (endMs !== null && endMs > maxEndMs) maxEndMs = endMs;
 
-      if (!KNOWN_SEGMENT_TAGS.has(tag)) {
+      if (!KNOWN_SEGMENT_TAGS.has(tag) && tag !== 'subtitle') {
         unknown.push({
           field: 'segmentType',
           value: tag,
           reason: RESERVED_NON_EDITABLE_TAGS.has(tag)
-            ? `segment <${tag}> is preserved read-only in R1`
+            ? `segment <${tag}> is preserved read-only`
             : `unrecognized segment tag <${tag}>`,
         });
       }
@@ -270,6 +272,9 @@ export function parseBlueprintDraft({
             bold: parseBoolAttr(subNode.attrs.text_bold),
             italic: parseBoolAttr(subNode.attrs.text_italic),
             underline: parseBoolAttr(subNode.attrs.text_underline),
+            outlineColor: subNode.attrs.text_outline_color ?? null,
+            outlineWidth: parseFiniteNum(subNode.attrs.text_outline_width),
+            fontRef: subNode.attrs.font_ref ?? null,
             rangeStart: parseFiniteNum(subNode.attrs.range_start),
             rangeEnd: parseFiniteNum(subNode.attrs.range_end),
             rawAttrs: { ...subNode.attrs },
@@ -277,12 +282,27 @@ export function parseBlueprintDraft({
         : [];
 
       const hasTemplate = Boolean(templateEl);
+      const hasKeywords = keywordEls.length > 0;
       const hasRangeStyles = subs.some((s) => s.rangeStart !== null || s.rangeEnd !== null);
+      const textSubs = subs.filter((s) => typeof s.text === 'string');
       const isTextLike = tag === 'text' || tag === 'subtitle' || tag === 'lyrics';
-      const plainText = subs.length === 1 && !hasRangeStyles ? subs[0].text : (subs.length > 0 ? subs.map((s) => s.text ?? '').join('\n') : null);
+      // Range-only <sub> nodes (no `text` attr) must NOT emit blank lines.
+      const plainText = textSubs.length === 1
+        ? textSubs[0].text
+        : (textSubs.length > 0 ? textSubs.map((s) => s.text).join('\n') : null);
       const editablePlainText = tag === 'text' && !hasTemplate && subs.length === 1 && !hasRangeStyles && typeof subs[0].text === 'string';
+      const editablePlainSubtitle = tag === 'subtitle' && !hasTemplate && !hasKeywords && subs.length === 1 && !hasRangeStyles && typeof subs[0].text === 'string';
+      let editRejectionReason = null;
+      if (tag === 'subtitle' && !editablePlainSubtitle) {
+        if (hasTemplate) editRejectionReason = 'subtitle uses <template>';
+        else if (hasKeywords) editRejectionReason = 'subtitle contains <keyword> highlights';
+        else if (hasRangeStyles) editRejectionReason = 'subtitle uses range_start/range_end rich styles';
+        else if (subs.length !== 1) editRejectionReason = `subtitle has ${subs.length} <sub> elements`;
+        else editRejectionReason = 'subtitle <sub> missing text attribute';
+      }
 
       if (tag === 'text') counts.text++;
+      else if (tag === 'subtitle') counts.subtitle++;
       else if (tag === 'video') counts.video++;
       else if (tag === 'image') counts.image++;
       else if (tag === 'audio') counts.audio++;
@@ -329,15 +349,33 @@ export function parseBlueprintDraft({
           subCount: subs.length,
           subs,
           hasTemplate,
+          hasKeywords,
           hasRangeStyles,
           editablePlainText,
+          editablePlainSubtitle,
+          ...(editRejectionReason ? { editRejectionReason } : {}),
+          ...(tag === 'subtitle' ? { group: 'unknown' } : {}),
           style: {
             alignment: node.attrs.text_alignment ?? null,
             typesetting: node.attrs.text_typesetting ?? null,
+            fontRef: node.attrs.font_ref ?? subs[0]?.fontRef ?? null,
+            letterSpacing: parseFiniteNum(node.attrs.letter_spacing),
+            lineSpacing: parseFiniteNum(node.attrs.line_spacing),
+            shadow: parseBoolAttr(node.attrs.text_shadow),
+            shadowColor: node.attrs.text_shadow_color ?? null,
+            shadowAlpha: parseFiniteNum(node.attrs.text_shadow_alpha),
+            shadowAngle: parseFiniteNum(node.attrs.text_shadow_angle),
+            shadowDistance: parseFiniteNum(node.attrs.text_shadow_distance),
+            shadowSmoothing: parseFiniteNum(node.attrs.text_shadow_smoothing),
             color: subs[0]?.color ?? null,
             size: subs[0]?.size ?? null,
             bold: subs[0]?.bold ?? null,
+            italic: subs[0]?.italic ?? null,
+            underline: subs[0]?.underline ?? null,
             alpha: subs[0]?.alpha ?? null,
+            outlineColor: subs[0]?.outlineColor ?? null,
+            outlineWidth: subs[0]?.outlineWidth ?? null,
+            background: bgEl ? { ...bgEl.attrs } : null,
           },
         } : {}),
         locator: {
@@ -385,6 +423,7 @@ export function parseBlueprintDraft({
     timing: {
       unit: 'ms',
       usPerMs: 1000,
+      mainDurationMs: mainDurationReliable ? mainCursorMs : null,
       durationMs: totalDurationMs,
       durationUs: Math.round(totalDurationMs * 1000),
       source: 'derived',
@@ -676,5 +715,33 @@ export function diffDraftSegments(beforeParsed, afterParsed) {
       changedCount: changed.length,
       unchangedCount: unchanged.length,
     },
+  };
+}
+
+/** Filter and/or paginate a parsed draft inspection result while preserving stateHash. */
+export function filterDraftInspection(parsed, { onlySubtitles = false, startMs, endMs, offset = 0, limit } = {}) {
+  let list = parsed.segments;
+  if (onlySubtitles) list = list.filter((s) => s.type === 'subtitle');
+  if (startMs !== undefined) list = list.filter((s) => s.endMs === null || s.endMs > startMs);
+  if (endMs !== undefined) list = list.filter((s) => s.startMs === null || s.startMs < endMs);
+  const totalMatched = list.length;
+  const start = Math.max(0, offset);
+  const sliced = limit !== undefined ? list.slice(start, start + limit) : list.slice(start);
+  return {
+    ...parsed,
+    segments: sliced,
+    ...(onlySubtitles || startMs !== undefined || endMs !== undefined || offset > 0 || limit !== undefined ? {
+      pagination: {
+        onlySubtitles: Boolean(onlySubtitles),
+        ...(startMs !== undefined ? { startMs } : {}),
+        ...(endMs !== undefined ? { endMs } : {}),
+        offset: start,
+        limit: limit ?? null,
+        totalMatched,
+        returnedCount: sliced.length,
+        hasMore: start + sliced.length < totalMatched,
+        stateHash: parsed.state?.stateHash ?? null,
+      },
+    } : {}),
   };
 }

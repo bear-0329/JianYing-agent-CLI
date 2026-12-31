@@ -11,6 +11,7 @@ import { BlueprintKitError } from './errors.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
 import {
   inspectDraft,
+  preflightDraftOperations,
   validateOperations,
   runDirectEditTask,
   runDirectCreateEditAndExport,
@@ -30,8 +31,8 @@ const SERVER_INSTRUCTIONS = [
   'Tools operate on real JianYing drafts (6 tools): jianying_create_draft, jianying_inspect_draft, jianying_get_preview_state, jianying_edit_task,',
   'jianying_export, jianying_run_create_edit_and_export.',
   'Use jianying_inspect_draft (read-only, no UI switch, no writes) to read segments, segId locators, and canonical stateHash before targeted edits.',
-  'Editing is done by YOUR agent: jianying_edit_task / jianying_run_create_edit_and_export apply 6 structured operation types',
-  '(set_canvas, add_video, add_audio, add_image, add_text, update_text) directly through the local native videoeditor-service runtime. They do NOT call',
+  'Editing is done by YOUR agent: jianying_edit_task / jianying_run_create_edit_and_export apply 12 structured operation types',
+  '(set_canvas, add_video, add_audio, add_image, add_text, update_text, import_subtitles, update_subtitle, shift_subtitles, delete_subtitles, replace_subtitles, set_subtitle_style) directly through the local native videoeditor-service runtime. They do NOT call',
   'POST /editor/task or the built-in Studio Agent and consume no JianYing agent credits or LLM quota.',
   'Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
   'All tool results are JSON text content: {ok:true,...} on success, or isError:true with {ok:false,code,message}.',
@@ -159,11 +160,122 @@ const OPERATION_SCHEMA = {
       required: ['type', 'target', 'newText'],
       additionalProperties: false,
     },
+    {
+      type: 'object',
+      description: '批量导入原生 <subtitle> 字幕集合（srtText 或 cues 二选一；默认拒绝重复与重叠）。 / Import a collection of native <subtitle> cues (either srtText or cues).',
+      properties: {
+        type: { type: 'string', const: 'import_subtitles', description: '操作类型：import_subtitles。 / Operation type: import_subtitles.' },
+        srtText: s('UTF-8 SRT 文本（与 cues 二选一）。 / Inline UTF-8 SRT string (mutually exclusive with cues).', { type: 'string', minLength: 1 }),
+        cues: {
+          type: 'array',
+          description: '结构化字幕数组（与 srtText 二选一）。 / Structured cues array (mutually exclusive with srtText).',
+          items: {
+            type: 'object',
+            properties: {
+              startMs: { type: 'integer', minimum: 0 },
+              endMs: { type: 'integer', minimum: 1 },
+              durationMs: { type: 'integer', minimum: 1 },
+              text: { type: 'string', minLength: 1 },
+              sourceIndex: { type: 'integer', minimum: 1 },
+            },
+            required: ['startMs', 'text'],
+            additionalProperties: false,
+          },
+          minItems: 1,
+        },
+        expectedStateHash: s('上次查询的主草稿摘要 stateHash。 / Expected canonical draft stateHash.', { type: 'string', minLength: 1 }),
+        style: s('可选：导入字幕的统一原生样式补丁。 / Optional subtitle style object.', { type: 'object' }),
+        onDuplicate: s('完全重复策略：reject（默认）或 skip（零写入跳过）。 / Duplicate policy: reject or skip.', { type: 'string', enum: ['reject', 'skip'], default: 'reject' }),
+        allowOverlap: s('可选：允许重叠（默认 false）。 / Allow overlapping intervals.', { type: 'boolean', default: false }),
+        allowOutOfBounds: s('可选：允许超出主轨时长（默认 false）。 / Allow endMs beyond main track duration.', { type: 'boolean', default: false }),
+      },
+      required: ['type'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      description: '按 segId 定点修改单条原生字幕的文案或起止时间。 / Targeted in-place update of a single native <subtitle> cue.',
+      properties: {
+        type: { type: 'string', const: 'update_subtitle' },
+        target: {
+          type: 'object',
+          properties: {
+            segId: { type: 'string', minLength: 1 },
+            xmlId: { type: 'string', minLength: 1 },
+          },
+          additionalProperties: false,
+        },
+        text: { type: 'string', minLength: 1 },
+        startMs: { type: 'integer', minimum: 0 },
+        endMs: { type: 'integer', minimum: 1 },
+        expectedText: { type: 'string' },
+        expectedStartMs: { type: 'integer', minimum: 0 },
+        expectedEndMs: { type: 'integer', minimum: 1 },
+        expectedStateHash: { type: 'string', minLength: 1 },
+        allowOverlap: { type: 'boolean' },
+        allowOutOfBounds: { type: 'boolean' },
+      },
+      required: ['type', 'target'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      description: '按 segIds 选区批量平移原生字幕时间（保持持续时长和选区内间隔）。 / Shift selected native subtitles by signed offsetMs.',
+      properties: {
+        type: { type: 'string', const: 'shift_subtitles' },
+        segIds: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
+        offsetMs: { type: 'integer' },
+        expectedStateHash: { type: 'string', minLength: 1 },
+        allowOverlap: { type: 'boolean' },
+        allowOutOfBounds: { type: 'boolean' },
+      },
+      required: ['type', 'segIds', 'offsetMs'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      description: '按 segIds 删除显式选中的原生字幕（不收缩主轨或影响其他轨道）。 / Delete explicitly selected native subtitles.',
+      properties: {
+        type: { type: 'string', const: 'delete_subtitles' },
+        segIds: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
+        expectedStateHash: { type: 'string', minLength: 1 },
+      },
+      required: ['type', 'segIds'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      description: '按 segIds 局部替换一组原生字幕为新的 srtText 或 cues。 / Replace selected native subtitles with new cues or srtText.',
+      properties: {
+        type: { type: 'string', const: 'replace_subtitles' },
+        segIds: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
+        srtText: { type: 'string', minLength: 1 },
+        cues: { type: 'array', items: { type: 'object' }, minItems: 1 },
+        expectedStateHash: { type: 'string', minLength: 1 },
+        style: { type: 'object' },
+        allowOverlap: { type: 'boolean' },
+        allowOutOfBounds: { type: 'boolean' },
+      },
+      required: ['type', 'segIds'],
+      additionalProperties: false,
+    },
+    {
+      type: 'object',
+      description: '对选中的原生字幕应用样式补丁（字号/颜色/粗体/对齐/纵向位置/描边/阴影/背景/换行边界等）。 / Patch style attributes on selected native subtitles.',
+      properties: {
+        type: { type: 'string', const: 'set_subtitle_style' },
+        segIds: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 },
+        style: { type: 'object' },
+        expectedStateHash: { type: 'string', minLength: 1 },
+      },
+      required: ['type', 'segIds', 'style'],
+      additionalProperties: false,
+    },
   ],
 };
 const OPERATIONS_SCHEMA = {
   type: 'array',
-  description: '按顺序执行的结构化编辑操作（1–200 项）：set_canvas 设置画布、add_video 添加主轨视频、add_audio 添加独立音频轨、add_image 叠加透明 PNG 贴图、add_text 写入绝对布局文字、update_text 定点修改普通文字。 / Ordered structured edit operations (1–200 items).',
+  description: '按顺序执行的结构化编辑操作（1–200 项，共 12 类：基础 6 类 + 原生字幕 6 类；单条 import_subtitles 可导入任意句数 SRT 集合）。 / Ordered structured edit operations (1–200 items across 12 types).',
   items: OPERATION_SCHEMA,
   minItems: 1,
   maxItems: 200,
@@ -250,7 +362,13 @@ function normalizeOperationsArgument(value) {
 }
 
 function mapToolArgumentError(error) {
-  if (error instanceof BlueprintKitError && ['INVALID_OPERATIONS', 'INVALID_EXPORT_OPTIONS', 'INVALID_DRAFT_NAME', 'INVALID_DRAFT_ID', 'INVALID_PROJECT_ID', 'INVALID_OPTIONS', 'DRAFT_DIRECTORY_INVALID'].includes(error.code)) {
+  if (error instanceof BlueprintKitError && [
+    'INVALID_OPERATIONS', 'INVALID_EXPORT_OPTIONS', 'INVALID_DRAFT_NAME', 'INVALID_DRAFT_ID',
+    'INVALID_PROJECT_ID', 'INVALID_OPTIONS', 'DRAFT_DIRECTORY_INVALID', 'INVALID_SUBTITLE_STYLE',
+    'INVALID_SRT', 'INVALID_SRT_ENCODING', 'INVALID_SRT_TIMECODE', 'INVALID_SRT_DURATION',
+    'INVALID_SRT_TEXT', 'INVALID_SRT_FORMAT_TAG', 'INVALID_SRT_DUPLICATE_INDEX',
+    'SRT_OUT_OF_ORDER', 'SRT_OVERLAP',
+  ].includes(error.code)) {
     return invalidArguments(error.message);
   }
   return error;
@@ -296,22 +414,38 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'jianying_inspect_draft',
-    description: '只读查询真实剪映草稿的画布、时长、素材引用、片段结构（含 segId/xmlId/起止时间/文案）及当前主草稿内容摘要 stateHash。零写入、不打开或切换剪映 UI，返回凭据可直接用于 jianying_edit_task 的 update_text。 / Read-only inspection of a real JianYing draft: returns canvas, timing, resources, segments (segId/xmlId/timing/text), and canonical stateHash. Performs zero writes and never opens or switches the JianYing UI.',
+    description: '只读查询真实剪映草稿的画布、时长、素材引用、片段结构（含 segId/xmlId/起止时间/文案与原生字幕）及当前主草稿内容摘要 stateHash。支持只看字幕、时间过滤与分页；零写入、不打开或切换剪映 UI。 / Read-only inspection of a real JianYing draft with optional subtitle filter and pagination. Performs zero writes and never opens or switches the JianYing UI.',
     inputSchema: {
       type: 'object',
       properties: {
         projectId: PROJECT_ID_SCHEMA,
+        onlySubtitles: s('可选：仅返回原生 <subtitle> 片段（默认 false）。 / Return only native <subtitle> segments.', { type: 'boolean', default: false }),
+        startMs: s('可选：过滤时间下界毫秒。 / Optional filter start time ms.', { type: 'integer', minimum: 0 }),
+        endMs: s('可选：过滤时间上界毫秒。 / Optional filter end time ms.', { type: 'integer', minimum: 1 }),
+        offset: s('可选：分页起始偏移（默认 0）。 / Pagination offset.', { type: 'integer', minimum: 0, default: 0 }),
+        limit: s('可选：单页最多返回片段数。 / Pagination page size.', { type: 'integer', minimum: 1, maximum: 500 }),
       },
       required: ['projectId'],
       additionalProperties: false,
     },
     async handler(args, client, context = {}) {
       assertArgsObject(args);
-      rejectUnknownArguments(args, ['projectId']);
+      rejectUnknownArguments(args, ['projectId', 'onlySubtitles', 'startMs', 'endMs', 'offset', 'limit']);
       const projectId = requireString(args, 'projectId');
+      const onlySubtitles = optionalBoolean(args, 'onlySubtitles');
+      const startMs = optionalInteger(args, 'startMs', { min: 0 });
+      const endMs = optionalInteger(args, 'endMs', { min: 1 });
+      const offset = optionalInteger(args, 'offset', { min: 0 });
+      const limit = optionalInteger(args, 'limit', { min: 1 });
+      if (limit !== undefined && limit > 500) throw invalidArguments('"limit" must be <= 500');
       try {
         return await inspectDraft({
           projectId,
+          onlySubtitles: Boolean(onlySubtitles),
+          startMs,
+          endMs,
+          offset: offset ?? 0,
+          limit,
           bridge: client,
           runtimeFactory: context.runtimeFactory,
           runtimeOptions: context.runtimeOptions,
@@ -348,17 +482,26 @@ export const TOOL_DEFINITIONS = [
         projectId: PROJECT_ID_SCHEMA,
         operations: OPERATIONS_SCHEMA,
         openAfter: OPEN_AFTER_SCHEMA,
+        dryRun: s('可选：仅执行只读预检规划（0 apply / 0 write / 0 mirror，不打开 UI），默认 false。 / Read-only preflight dry-run without writing or opening UI (default false).', { type: 'boolean', default: false }),
       },
       required: ['projectId', 'operations'],
       additionalProperties: false,
     },
     async handler(args, client, context = {}) {
       assertArgsObject(args);
-      rejectUnknownArguments(args, ['projectId', 'operations', 'openAfter']);
+      rejectUnknownArguments(args, ['projectId', 'operations', 'openAfter', 'dryRun']);
       const projectId = requireString(args, 'projectId');
       const operations = normalizeOperationsArgument(args.operations);
       const openAfter = optionalBoolean(args, 'openAfter');
+      const dryRun = optionalBoolean(args, 'dryRun');
       try {
+        if (dryRun === true) {
+          return await preflightDraftOperations({
+            projectId, operations, bridge: client,
+            runtimeFactory: context.runtimeFactory, runtimeOptions: context.runtimeOptions,
+            draftsRoot: context.workflowOptions?.draftsRoot,
+          });
+        }
         return await runDirectEditTask({
           projectId, operations, openAfter: openAfter !== false, bridge: client,
           runtimeFactory: context.runtimeFactory, runtimeOptions: context.runtimeOptions,
@@ -456,7 +599,8 @@ function toolErrorResult(error) {
   const message = error && typeof error.message === 'string' ? error.message : String(error);
   const body = { ok: false, code, message };
   if (error && typeof error === 'object') {
-    if (error.stage !== undefined) body.stage = error.stage;
+    const stage = error.stage !== undefined ? error.stage : error.trace?.stage;
+    if (stage !== undefined) body.stage = stage;
     const persisted = error.persisted !== undefined ? error.persisted : error.trace?.persisted;
     if (persisted !== undefined) body.persisted = persisted;
     if (error.trace?.requestId) body.requestId = error.trace.requestId;

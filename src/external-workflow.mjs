@@ -13,7 +13,9 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 import { BlueprintKitError } from './errors.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
 import { DraftRuntimeClient } from './draft-runtime.mjs';
-import { resolvePlainTextTarget } from './draft-xml.mjs';
+import { resolvePlainTextTarget, filterDraftInspection } from './draft-xml.mjs';
+import { normalizeSubtitleCues, serializeSrt } from './subtitle-srt.mjs';
+import { validateSubtitleStyle, planSubtitleOperations } from './subtitle-xml.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
 export const MAX_OPERATIONS = 200;
@@ -72,6 +74,15 @@ export async function resolveDraftDirectory({ projectId, draftName, draftsRoot =
   throw fail('DRAFT_DIRECTORY_UNRESOLVED', `Could not resolve a draft directory for projectId ${projectId} under ${root}. Pass draftDir explicitly if the project is stored elsewhere.`, { projectId, draftsRoot: root });
 }
 
+const SUBTITLE_OPERATION_TYPES = new Set([
+  'import_subtitles',
+  'update_subtitle',
+  'shift_subtitles',
+  'delete_subtitles',
+  'replace_subtitles',
+  'set_subtitle_style',
+]);
+
 const OPERATION_KEYS = {
   set_canvas: ['type', 'width', 'height'],
   add_video: ['type', 'path', 'materialStartMs', 'durationMs'],
@@ -79,6 +90,12 @@ const OPERATION_KEYS = {
   add_image: ['type', 'path', 'startMs', 'durationMs', 'fadeInMs', 'fadeOutMs'],
   add_text: ['type', 'text', 'startMs', 'durationMs', 'size', 'color', 'bold', 'x', 'y', 'scale', 'rotation'],
   update_text: ['type', 'target', 'expectedText', 'newText', 'expectedStateHash'],
+  import_subtitles: ['type', 'srtText', 'cues', 'expectedStateHash', 'style', 'onDuplicate', 'allowOverlap', 'allowOutOfBounds'],
+  update_subtitle: ['type', 'target', 'text', 'startMs', 'endMs', 'expectedText', 'expectedStartMs', 'expectedEndMs', 'expectedStateHash', 'allowOverlap', 'allowOutOfBounds'],
+  shift_subtitles: ['type', 'segIds', 'offsetMs', 'expectedStateHash', 'allowOverlap', 'allowOutOfBounds'],
+  delete_subtitles: ['type', 'segIds', 'expectedStateHash'],
+  replace_subtitles: ['type', 'segIds', 'srtText', 'cues', 'expectedStateHash', 'style', 'allowOverlap', 'allowOutOfBounds'],
+  set_subtitle_style: ['type', 'segIds', 'style', 'expectedStateHash'],
 };
 
 function checkOperationKeys(op, index, type) {
@@ -214,6 +231,86 @@ export function validateOperations(operations) {
         ...(raw.expectedStateHash !== undefined ? { expectedStateHash: raw.expectedStateHash } : {}),
       };
     }
+    if (SUBTITLE_OPERATION_TYPES.has(type)) {
+      if (raw.expectedStateHash !== undefined && (typeof raw.expectedStateHash !== 'string' || !raw.expectedStateHash.trim())) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].expectedStateHash must be a non-empty string when provided`);
+      }
+      const checkSegIds = (arr, field = 'segIds') => {
+        if (!Array.isArray(arr) || arr.length === 0) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}].${field} must be a non-empty array of segId strings`);
+        }
+        const seen = new Set();
+        return arr.map((id, si) => {
+          if (typeof id !== 'string' || !id.trim()) {
+            throw fail('INVALID_OPERATIONS', `operations[${index}].${field}[${si}] must be a non-empty string`);
+          }
+          if (seen.has(id)) {
+            throw fail('INVALID_OPERATIONS', `operations[${index}].${field} contains duplicate segId "${id}"`);
+          }
+          seen.add(id);
+          return id;
+        });
+      };
+      if (type === 'import_subtitles') {
+        if (raw.onDuplicate !== undefined && !['reject', 'skip'].includes(raw.onDuplicate)) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}].onDuplicate must be "reject" or "skip"`);
+        }
+        if (raw.allowOverlap !== undefined && typeof raw.allowOverlap !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].allowOverlap must be boolean`);
+        if (raw.allowOutOfBounds !== undefined && typeof raw.allowOutOfBounds !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].allowOutOfBounds must be boolean`);
+        normalizeSubtitleCues({ srtText: raw.srtText, cues: raw.cues }, { allowOverlap: Boolean(raw.allowOverlap) });
+        if (raw.style !== undefined) validateSubtitleStyle(raw.style);
+        return { ...raw };
+      }
+      if (type === 'update_subtitle') {
+        const target = raw.target;
+        if (!target || typeof target !== 'object' || Array.isArray(target)) throw fail('INVALID_OPERATIONS', `operations[${index}].target must be an object`);
+        const unknownT = Object.keys(target).filter((k) => !['segId', 'xmlId'].includes(k));
+        if (unknownT.length) throw fail('INVALID_OPERATIONS', `operations[${index}].target has unknown field(s): ${unknownT.join(', ')}`);
+        if (!target.segId && !target.xmlId) throw fail('INVALID_OPERATIONS', `operations[${index}].target must specify segId or xmlId`);
+        if (target.segId !== undefined && (typeof target.segId !== 'string' || !target.segId.trim())) throw fail('INVALID_OPERATIONS', `operations[${index}].target.segId must be a non-empty string`);
+        if (target.xmlId !== undefined && (typeof target.xmlId !== 'string' || !target.xmlId.trim())) throw fail('INVALID_OPERATIONS', `operations[${index}].target.xmlId must be a non-empty string`);
+        if (raw.text === undefined && raw.startMs === undefined && raw.endMs === undefined) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}] (update_subtitle) must specify at least one of text, startMs, or endMs`);
+        }
+        if (raw.text !== undefined && (typeof raw.text !== 'string' || !raw.text.trim())) throw fail('INVALID_OPERATIONS', `operations[${index}].text must be a non-empty string`);
+        checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
+        checkOptionalNumber(raw, 'endMs', index, { integer: true, min: 1 });
+        checkOptionalNumber(raw, 'expectedStartMs', index, { integer: true, min: 0 });
+        checkOptionalNumber(raw, 'expectedEndMs', index, { integer: true, min: 1 });
+        if (raw.startMs !== undefined && raw.endMs !== undefined && raw.endMs <= raw.startMs) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}].endMs must be > startMs`);
+        }
+        if (raw.expectedText !== undefined && typeof raw.expectedText !== 'string') throw fail('INVALID_OPERATIONS', `operations[${index}].expectedText must be a string`);
+        if (raw.allowOverlap !== undefined && typeof raw.allowOverlap !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].allowOverlap must be boolean`);
+        if (raw.allowOutOfBounds !== undefined && typeof raw.allowOutOfBounds !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].allowOutOfBounds must be boolean`);
+        return { ...raw };
+      }
+      if (type === 'shift_subtitles') {
+        const segIds = checkSegIds(raw.segIds);
+        if (!Number.isInteger(raw.offsetMs) || raw.offsetMs === 0) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}].offsetMs must be a non-zero integer`);
+        }
+        if (raw.allowOverlap !== undefined && typeof raw.allowOverlap !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].allowOverlap must be boolean`);
+        if (raw.allowOutOfBounds !== undefined && typeof raw.allowOutOfBounds !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].allowOutOfBounds must be boolean`);
+        return { ...raw, segIds };
+      }
+      if (type === 'delete_subtitles') {
+        const segIds = checkSegIds(raw.segIds);
+        return { ...raw, segIds };
+      }
+      if (type === 'replace_subtitles') {
+        const segIds = checkSegIds(raw.segIds);
+        if (raw.allowOverlap !== undefined && typeof raw.allowOverlap !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].allowOverlap must be boolean`);
+        if (raw.allowOutOfBounds !== undefined && typeof raw.allowOutOfBounds !== 'boolean') throw fail('INVALID_OPERATIONS', `operations[${index}].allowOutOfBounds must be boolean`);
+        normalizeSubtitleCues({ srtText: raw.srtText, cues: raw.cues }, { allowOverlap: Boolean(raw.allowOverlap) });
+        if (raw.style !== undefined) validateSubtitleStyle(raw.style);
+        return { ...raw, segIds };
+      }
+      // set_subtitle_style
+      const segIds = checkSegIds(raw.segIds);
+      const style = validateSubtitleStyle(raw.style, { requireNonEmpty: true });
+      return { ...raw, segIds, style };
+    }
     // add_text
     if (typeof raw.text !== 'string' || !raw.text.length) throw fail('INVALID_OPERATIONS', `operations[${index}].text must be a non-empty string`);
     checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
@@ -291,36 +388,48 @@ export async function editDraftDirect({
     let startIndex = 0;
 
     // Unified pre-flight check before ANY write operation so stale state hashes
-    // or invalid/missing update_text targets reject with ZERO writes (even on
-    // empty drafts with add_video or 2-op sequential requests).
+    // or invalid/missing update_text / subtitle operations reject with ZERO writes.
     const updateOps = ops.filter((o) => o.type === 'update_text');
-    if (updateOps.length > 0 && typeof runtime.inspect === 'function') {
+    const subtitleOps = ops.filter((o) => SUBTITLE_OPERATION_TYPES.has(o.type));
+    const currentInfo = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
+    const isEmptyDraft = (currentInfo?.segmentCount ?? 0) === 0;
+    if (isEmptyDraft && subtitleOps.length > 0) {
+      throw fail('SUBTITLE_REQUIRES_SEEDED_MAIN', 'Subtitle operations require an existing seeded <main> video track; create/add the main video first, inspect the draft, then import subtitles.', {
+        stage: 'preflight',
+      });
+    }
+    if ((updateOps.length > 0 || subtitleOps.length > 0) && typeof runtime.inspect === 'function') {
       const initialParsed = runtime.inspect({ projectId });
-      for (const upd of updateOps) {
-        if (upd.expectedStateHash !== undefined) {
+      for (const op of ops) {
+        if (op.expectedStateHash !== undefined) {
           if (!initialParsed.state?.verifiable || !initialParsed.state?.stateHash) {
             throw fail('DRAFT_STATE_UNVERIFIABLE', 'Cannot verify expectedStateHash because canonical draft_info.json hash is unavailable', { stage: 'preflight' });
           }
-          if (upd.expectedStateHash !== initialParsed.state.stateHash) {
-            throw fail('DRAFT_STATE_STALE', `Draft state changed since last read (expected ${upd.expectedStateHash}, actual draftInfoHash=${initialParsed.state.stateHash})`, {
+          if (op.expectedStateHash !== initialParsed.state.stateHash) {
+            throw fail('DRAFT_STATE_STALE', `Draft state changed since last read (expected ${op.expectedStateHash}, actual draftInfoHash=${initialParsed.state.stateHash})`, {
               stage: 'preflight',
-              expectedStateHash: upd.expectedStateHash,
+              expectedStateHash: op.expectedStateHash,
               actualDraftInfoHash: initialParsed.state.stateHash,
             });
           }
         }
+      }
+      for (const upd of updateOps) {
         resolvePlainTextTarget(initialParsed, { target: upd.target, expectedText: upd.expectedText });
+      }
+      if (subtitleOps.length > 0) {
+        planSubtitleOperations(initialParsed, subtitleOps);
       }
     }
 
     // Unified batch path for DraftRuntimeClient:
-    // - Non-empty draft with >= 2 ops: single atomic-style applyBatch (unified precheck + 1 apply + 1 write,
-    //   also preventing a 2-op [add_image, update_text(H2)] request from tripping on its own first write).
-    // - Empty draft with > 2 ops (or >= 2 ops when seeding first video): seed <main> with first add_video
-    //   after pre-flight validation, then batch all remaining ops.
-    const currentInfo = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
-    const isEmptyDraft = (currentInfo?.segmentCount ?? 0) === 0;
-    const shouldBatch = typeof runtime.applyBatch === 'function' && ((!isEmptyDraft && ops.length >= 2) || (isEmptyDraft && ops.length > 2));
+    // - Non-empty draft with >= 2 ops OR containing any R2 subtitle op: single applyBatch
+    //   (unified precheck + 1 apply + 1 write).
+    // - Empty draft with > 2 ops (non-subtitle): seed <main> with first add_video then batch remaining.
+    const shouldBatch = typeof runtime.applyBatch === 'function' && (
+      (!isEmptyDraft && (ops.length >= 2 || subtitleOps.length > 0))
+      || (isEmptyDraft && ops.length > 2)
+    );
     if (shouldBatch) {
       const firstVideoIdx = isEmptyDraft ? ops.findIndex((o) => o.type === 'add_video') : -1;
       if (!isEmptyDraft || firstVideoIdx >= 0) {
@@ -525,6 +634,11 @@ export async function inspectDraft({
   draftName,
   draftsRoot,
   workspaceDir,
+  onlySubtitles = false,
+  startMs,
+  endMs,
+  offset = 0,
+  limit,
   runtimeOptions = {},
   runtimeFactory,
   bridge,
@@ -547,15 +661,123 @@ export async function inspectDraft({
   });
   try {
     if (runtime.start) await runtime.start();
+    let parsed;
     if (typeof runtime.inspectDraft === 'function') {
-      return await runtime.inspectDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}), projectId });
+      parsed = await runtime.inspectDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}), projectId, onlySubtitles, startMs, endMs, offset, limit });
+    } else {
+      await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+      if (typeof runtime.inspect === 'function') parsed = runtime.inspect({ projectId, onlySubtitles, startMs, endMs, offset, limit });
+      else throw fail('DRAFT_RUNTIME_UNSUPPORTED', 'Runtime does not implement inspectDraft()');
     }
-    await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
-    if (typeof runtime.inspect === 'function') return runtime.inspect({ projectId });
-    throw fail('DRAFT_RUNTIME_UNSUPPORTED', 'Runtime does not implement inspectDraft()');
+    if (!parsed.pagination && (onlySubtitles || startMs !== undefined || endMs !== undefined || offset > 0 || limit !== undefined)) {
+      return filterDraftInspection(parsed, { onlySubtitles, startMs, endMs, offset, limit });
+    }
+    return parsed;
   } finally {
     if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
   }
+}
+
+/**
+ * Strictly read-only preflight planning for edit operations (0 apply, 0 write,
+ * 0 mirror, never opens UI). Shares the exact same planner as real execution.
+ */
+export async function preflightDraftOperations({
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  operations,
+  fps = 30,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  const ops = validateOperations(operations);
+  let dir;
+  if (draftDir !== undefined) {
+    dir = assertDraftDirectory(draftDir);
+  } else {
+    dir = await resolveDraftDirectory({
+      projectId: projectId ?? undefined,
+      draftName,
+      draftsRoot: draftsRoot ?? defaultDraftsRoot(),
+      bridge,
+    });
+  }
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({
+    ...runtimeOptions,
+    ...(workspaceDir ? { workspaceDir } : {}),
+  });
+  try {
+    if (runtime.start) await runtime.start();
+    await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+    if (typeof runtime.preflightOperations === 'function') {
+      return runtime.preflightOperations(ops, { projectId, fps });
+    }
+    const parsed = runtime.inspect({ projectId });
+    const subtitleOps = ops.filter((o) => SUBTITLE_OPERATION_TYPES.has(o.type));
+    const subtitlePlan = subtitleOps.length ? planSubtitleOperations(parsed, subtitleOps, { fps }) : null;
+    return {
+      ok: true,
+      dryRun: true,
+      projectId,
+      draftDir: dir,
+      stateHash: parsed.state?.stateHash ?? null,
+      operationCount: ops.length,
+      commitStats: {
+        applyAttempts: 0, applySucceeded: 0, writeAttempts: 0, writeSucceeded: 0,
+        mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: false,
+      },
+      subtitlePlan,
+    };
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+  }
+}
+
+/**
+ * Read back native `<subtitle>` segments from a closed draft and serialize them
+ * to UTF-8 SRT. Explicitly tagged `source: 'serialized_from_readback'` to
+ * distinguish from JianYing native subtitle file exports.
+ */
+export async function exportSubtitlesSrt({
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  const inspected = await inspectDraft({
+    projectId, draftDir, draftName, draftsRoot, workspaceDir, onlySubtitles: true,
+    runtimeOptions, runtimeFactory, bridge,
+  });
+  const cues = inspected.segments
+    .filter((s) => s.type === 'subtitle' && Number.isInteger(s.startMs) && Number.isInteger(s.endMs))
+    .sort((a, b) => (a.startMs - b.startMs) || (a.endMs - b.endMs))
+    .map((s, idx) => ({
+      index: idx + 1,
+      segId: s.segId,
+      xmlId: s.xmlId,
+      startMs: s.startMs,
+      endMs: s.endMs,
+      durationMs: s.durationMs,
+      text: s.text ?? '',
+    }));
+  return {
+    source: 'serialized_from_readback',
+    projectId: inspected.projectId,
+    draftDir: inspected.draftDir,
+    stateHash: inspected.state?.stateHash ?? null,
+    cueCount: cues.length,
+    srtText: serializeSrt(cues),
+    cues,
+  };
 }
 
 export { inspectDraft as inspectDraftDirect };

@@ -7,12 +7,14 @@
 //   commands; they require a lyra-cli-authorized host shell and only write the
 //   lyra shadow workspace (not the real App draft).
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { BlueprintKit, LocalLyraExecutor } from './blueprint-kit.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
 import {
   inspectDraft,
+  preflightDraftOperations,
+  exportSubtitlesSrt,
   runDirectEditTask,
   runDirectEditAndExport,
   runDirectCreateEditAndExport,
@@ -100,13 +102,15 @@ async function main() {
       '',
       'Direct external-agent commands (native bridge + direct native draft runtime; NO built-in Studio Agent / credits):',
       '  create-draft        --name <name> [--draft-id <id>] [--discovery <path>]',
-      '  inspect-draft       (--project-id <id> | --draft-dir <abs> | --draft-name <name>) [--workspace-dir <abs>] [--drafts-root <abs>]',
+      '  inspect-draft       (--project-id <id> | --draft-dir <abs> | --draft-name <name>) [--only-subtitles] [--start-ms n] [--end-ms n] [--offset n] [--limit n] [--workspace-dir <abs>] [--drafts-root <abs>]',
+      '  preflight           (--project-id <id> | --draft-dir <abs>) (--operations <json> | --ops-file <path>) [--workspace-dir <abs>] [--drafts-root <abs>]',
+      '  export-srt          (--project-id <id> | --draft-dir <abs>) [--out <abs.srt>] [--workspace-dir <abs>] [--drafts-root <abs>]',
       '  edit-task           --project-id <id> (--operations <json> | --ops-file <path>) [--no-open] [--draft-dir <abs>] [--workspace-dir <abs>] [--drafts-root <abs>]',
       '  export              --project-id <id> --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video] [--request-id id] [--no-wait]',
       '  run-export          --project-id <id> (--operations <json> | --ops-file <path>) --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video]',
       '  run-create-export   --name <name> (--operations <json> | --ops-file <path>) --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video]',
       '',
-      '  Operations JSON supports: set_canvas, add_video, add_audio, add_image, add_text, update_text (1-200 items).',
+      '  Operations JSON supports 12 types (1-200 items): set_canvas, add_video, add_audio, add_image, add_text, update_text, import_subtitles, update_subtitle, shift_subtitles, delete_subtitles, replace_subtitles, set_subtitle_style.',
       '  Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
       '',
       'Auxiliary blueprint commands (require a lyra-cli-authorized host shell; write lyra shadow workspace only):',
@@ -180,9 +184,43 @@ async function main() {
       ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
       ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
       ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      ...(args['only-subtitles'] === true ? { onlySubtitles: true } : {}),
+      ...(args['start-ms'] !== undefined ? { startMs: Number(args['start-ms']) } : {}),
+      ...(args['end-ms'] !== undefined ? { endMs: Number(args['end-ms']) } : {}),
+      ...(args.offset !== undefined ? { offset: Number(args.offset) } : {}),
+      ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}),
       ...commonEditArgs(args),
       ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
     });
+  } else if (command === 'preflight') {
+    if (!args['project-id'] && !args['draft-dir'] && !args['draft-name']) {
+      throw new Error('one of --project-id, --draft-dir, or --draft-name is required');
+    }
+    const operations = readOperationsArg(args);
+    out = await preflightDraftOperations({
+      ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      operations,
+      ...commonEditArgs(args),
+      ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
+    });
+  } else if (command === 'export-srt') {
+    if (!args['project-id'] && !args['draft-dir'] && !args['draft-name']) {
+      throw new Error('one of --project-id, --draft-dir, or --draft-name is required');
+    }
+    out = await exportSubtitlesSrt({
+      ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      ...commonEditArgs(args),
+      ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
+    });
+    if (args.out !== undefined) {
+      const outPath = resolve(String(args.out));
+      writeFileSync(outPath, out.srtText, 'utf8');
+      out.outPath = outPath;
+    }
   } else if (command === 'export') {
     if (!args['project-id']) throw new Error('--project-id is required');
     if (!args.directory) throw new Error('--directory is required');
@@ -236,13 +274,14 @@ async function main() {
 }
 
 main().catch((error) => {
+  const stage = error.stage !== undefined ? error.stage : error.trace?.stage;
   const payload = {
     ok: false,
     code: error.code,
     message: error.message,
     ...(error.errCode !== undefined ? { errCode: error.errCode } : {}),
     ...(error.errMsg !== undefined ? { errMsg: error.errMsg } : {}),
-    ...(error.stage !== undefined ? { stage: error.stage } : {}),
+    ...(stage !== undefined ? { stage } : {}),
     ...(error.persisted !== undefined ? { persisted: error.persisted } : (error.trace?.persisted !== undefined ? { persisted: error.trace.persisted } : {})),
     ...(error.trace?.requestId ? { requestId: error.trace.requestId } : {}),
     ...(error.trace ? {

@@ -23,7 +23,15 @@ import {
   resolvePlainTextTarget,
   updatePlainTextInXml,
   extractSelectionManifest,
+  filterDraftInspection,
 } from './draft-xml.mjs';
+import {
+  buildSubtitleXml,
+  updateSubtitleInXml,
+  deleteSubtitlesInXml,
+  appendSubtitlesInXml,
+  planSubtitleOperations,
+} from './subtitle-xml.mjs';
 
 function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
@@ -897,7 +905,7 @@ export class DraftRuntimeClient {
    * Read-only inspection of the currently opened draft session.
    * Never mutates target_draft.xml, never calls applyBlueprintTarget or draft/writeFile.
    */
-  inspect({ projectId = null } = {}) {
+  inspect({ projectId = null, onlySubtitles = false, startMs, endMs, offset = 0, limit } = {}) {
     const session = this._requireSession();
     const resolvedNow = resolveCanonicalDraftInfoPaths(session.draftDir);
     if (resolvedNow.canonicalDraftInfoPath !== session.draftInfoPath || resolvedNow.timelineId !== session.timelineId) {
@@ -925,7 +933,7 @@ export class DraftRuntimeClient {
         hashAfter,
       });
     }
-    return parseBlueprintDraft({
+    const parsed = parseBlueprintDraft({
       xml,
       idMap,
       resourceMap,
@@ -938,15 +946,57 @@ export class DraftRuntimeClient {
       draftDir: session.draftDir,
       sessionRevision: session.revision,
     });
+    return filterDraftInspection(parsed, { onlySubtitles, startMs, endMs, offset, limit });
   }
 
   /**
    * Open a closed draft in read-only mode (player/create + load + syncBlueprint)
    * and return the structured inspection result without modifying the draft.
    */
-  async inspectDraft({ draftDir, workspaceDir, projectId = null } = {}) {
+  async inspectDraft({ draftDir, workspaceDir, projectId = null, onlySubtitles = false, startMs, endMs, offset = 0, limit } = {}) {
     await this.openDraft({ draftDir, workspaceDir });
-    return this.inspect({ projectId });
+    return this.inspect({ projectId, onlySubtitles, startMs, endMs, offset, limit });
+  }
+
+  /**
+   * Read-only preflight planning for subtitle/text operations (0 apply, 0 write, 0 mirror).
+   */
+  preflightOperations(ops, { projectId = null, fps = 30 } = {}) {
+    const session = this._requireSession();
+    const parsed = this.inspect({ projectId });
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op.expectedStateHash !== undefined) {
+        this._assertExpectedStateHash(session, op.expectedStateHash, { stage: 'preflight' });
+      }
+      if (op.type === 'update_text') {
+        resolvePlainTextTarget(parsed, { target: op.target, expectedText: op.expectedText });
+      }
+    }
+    const subtitleOps = ops.filter((o) => [
+      'import_subtitles', 'update_subtitle', 'shift_subtitles',
+      'delete_subtitles', 'replace_subtitles', 'set_subtitle_style',
+    ].includes(o.type));
+    const subtitlePlan = subtitleOps.length ? planSubtitleOperations(parsed, subtitleOps, { fps }) : null;
+    return {
+      ok: true,
+      dryRun: true,
+      projectId,
+      draftDir: session.draftDir,
+      stateHash: parsed.state.stateHash,
+      operationCount: ops.length,
+      commitStats: {
+        applyAttempts: 0,
+        applySucceeded: 0,
+        writeAttempts: 0,
+        writeSucceeded: 0,
+        mirrorAttempts: 0,
+        mirrorSucceeded: 0,
+        mirrorStatus: 'not_applicable',
+        persisted: false,
+      },
+      subtitlePlan,
+    };
   }
 
   getSessionInfo() {
@@ -1010,13 +1060,21 @@ export class DraftRuntimeClient {
     } catch (error) {
       if (trace) {
         trace.errorCode = error?.code || 'DRAFT_COMMIT_FAILED';
+        const traceSnap = this._snapshotCommitStats(trace);
         if (error?.code === 'DRAFT_RUNTIME_TIMEOUT' || error?.code === 'DRAFT_RUNTIME_DISCONNECTED') {
           trace.persisted = 'unknown';
           throw fail(error.code, `${error.message} (persistence state unknown; re-inspect draft before retrying)`, {
+            stage: trace.stage,
             persisted: 'unknown',
             trace: this._snapshotCommitStats(trace),
           });
         }
+        throw fail(error?.code || 'DRAFT_COMMIT_FAILED', error?.message || String(error), {
+          stage: trace.stage,
+          persisted: false,
+          trace: traceSnap,
+          ...(error?.response ? { response: error.response } : {}),
+        });
       }
       throw error;
     }
@@ -1200,12 +1258,12 @@ export class DraftRuntimeClient {
   }
 
   /**
-   * Apply multiple non-empty-draft operations (update_text, set_canvas, add_video,
-   * add_audio, add_image, add_text) in a single resource-import + single
-   * target_draft.xml commit (`applyBlueprintTarget` + `draft/writeFile`).
-   * Validates ALL operations (paths, options, state hashes, and update_text
-   * targets) BEFORE importing resources or touching target_draft.xml so that any
-   * pre-commit failure leaves zero partial writes.
+   * Apply one or more non-empty-draft operations (set_canvas, add_video,
+   * add_audio, add_image, add_text, update_text, and all 6 native R2 subtitle
+   * operations) in a single resource-import + single target_draft.xml commit
+   * (`applyBlueprintTarget` + `draft/writeFile`).
+   * Validates ALL operations (paths, options, state hashes, targets, subtitle
+   * intervals/overlaps/duplicates) BEFORE importing resources or touching disk.
    */
   async applyBatch(ops) {
     if (!Array.isArray(ops) || ops.length === 0) return [];
@@ -1213,6 +1271,11 @@ export class DraftRuntimeClient {
     if ((session.segmentCount ?? 0) === 0) {
       throw fail('DRAFT_BATCH_REQUIRES_SEEDED_MAIN', 'applyBatch requires an already-seeded <main> track');
     }
+
+    const SUBTITLE_OP_TYPES = new Set([
+      'import_subtitles', 'update_subtitle', 'shift_subtitles',
+      'delete_subtitles', 'replace_subtitles', 'set_subtitle_style',
+    ]);
 
     const trace = this._beginTrace('applyBatch', session);
     try {
@@ -1222,23 +1285,44 @@ export class DraftRuntimeClient {
       }
       const { idMap, resourceMap, selectionIndex } = this._readWorkspaceMaps(session);
       const draftInfoHash = this._readDraftInfoHash(session);
+      const parsedBefore = parseBlueprintDraft({
+        xml: baseXml,
+        idMap,
+        resourceMap,
+        selectionIndex,
+        draftInfoHash,
+        canonicalDraftInfoPath: session.draftInfoPath,
+        canonicalSource: session.canonicalSource,
+        timelineId: session.timelineId,
+        draftDir: session.draftDir,
+        sessionRevision: session.revision,
+      });
 
       // Phase 1: full pre-validation before any resource import or disk write.
       trace.stage = 'precheck';
       const mediaPaths = [];
       let workingXml = baseXml;
       const preResolvedUpdates = new Map();
+      const subtitleOpsWithIndex = [];
       let batchExpectedStateHash;
+      let hasMutatingOp = false;
+
       for (let i = 0; i < ops.length; i++) {
         const op = ops[i];
         if (!op || typeof op !== 'object') throw fail('INVALID_OPERATIONS', `batch op[${i}] must be an object`);
+        if (op.expectedStateHash !== undefined) {
+          this._assertExpectedStateHash(session, op.expectedStateHash, { stage: 'precheck' });
+          batchExpectedStateHash = op.expectedStateHash;
+        }
         if (op.type === 'set_canvas') {
           positiveInt(op.width, 'width');
           positiveInt(op.height, 'height');
+          hasMutatingOp = true;
         } else if (op.type === 'add_video') {
           mediaPaths.push(assertExistingAbsoluteFile(op.path, 'path'));
           if (op.materialStartMs !== undefined) nonNegativeInt(op.materialStartMs, 'materialStartMs');
           if (op.durationMs !== undefined) positiveInt(op.durationMs, 'durationMs');
+          hasMutatingOp = true;
         } else if (op.type === 'add_audio') {
           mediaPaths.push(assertExistingAbsoluteFile(op.path, 'path'));
           nonNegativeInt(op.startMs ?? 0, 'startMs');
@@ -1258,20 +1342,21 @@ export class DraftRuntimeClient {
               if (k.volume < 0 || k.volume > 1000) throw fail('INVALID_OPTIONS', `keyframes[${idx}].volume must be between 0 and 1000`);
             });
           }
+          hasMutatingOp = true;
         } else if (op.type === 'add_image') {
           mediaPaths.push(assertExistingAbsoluteFile(op.path, 'path'));
           nonNegativeInt(op.startMs ?? 0, 'startMs');
           positiveInt(op.durationMs ?? 3000, 'durationMs');
           nonNegativeInt(op.fadeInMs ?? 0, 'fadeInMs');
           nonNegativeInt(op.fadeOutMs ?? 0, 'fadeOutMs');
+          hasMutatingOp = true;
         } else if (op.type === 'add_text') {
           if (typeof op.text !== 'string' || !op.text.length) throw fail('INVALID_OPTIONS', '"text" must be a non-empty string');
           nonNegativeInt(op.startMs ?? 0, 'startMs');
           positiveInt(op.durationMs ?? 3000, 'durationMs');
+          hasMutatingOp = true;
         } else if (op.type === 'update_text') {
           if (typeof op.newText !== 'string' || !op.newText.length) throw fail('INVALID_OPTIONS', '"newText" must be a non-empty string');
-          this._assertExpectedStateHash(session, op.expectedStateHash, { stage: 'precheck' });
-          if (op.expectedStateHash !== undefined) batchExpectedStateHash = op.expectedStateHash;
           const currentParsed = parseBlueprintDraft({
             xml: workingXml,
             idMap,
@@ -1297,9 +1382,47 @@ export class DraftRuntimeClient {
             previousText: updated.previousText,
             newText: op.newText,
           });
+          hasMutatingOp = true;
+        } else if (SUBTITLE_OP_TYPES.has(op.type)) {
+          subtitleOpsWithIndex.push({ index: i, op });
         } else {
           throw fail('INVALID_OPERATIONS', `Unsupported batch operation type: ${String(op.type)}`);
         }
+      }
+
+      // Plan and validate all subtitle operations together before any import or write.
+      const subtitlePlanByIndex = new Map();
+      let subtitlePlan = null;
+      if (subtitleOpsWithIndex.length > 0) {
+        subtitlePlan = planSubtitleOperations(parsedBefore, subtitleOpsWithIndex.map((x) => x.op));
+        for (let k = 0; k < subtitleOpsWithIndex.length; k++) {
+          const plan = subtitlePlan.perOpPlans[k];
+          subtitlePlanByIndex.set(subtitleOpsWithIndex[k].index, plan);
+          if (!plan.noOp) hasMutatingOp = true;
+        }
+      }
+
+      // Pure no-op batch (e.g. import_subtitles with onDuplicate="skip" when all cues already exist):
+      // perform ZERO apply / ZERO write / ZERO mirror.
+      if (!hasMutatingOp) {
+        trace.stage = 'noop';
+        const commitStats = this._snapshotCommitStats(trace);
+        return ops.map((op, i) => {
+          const sp = subtitlePlanByIndex.get(i);
+          return {
+            type: op.type,
+            ...(sp ? {
+              duplicateStatus: sp.duplicateStatus,
+              inputCount: sp.inputCount,
+              addedCount: 0,
+              skippedCount: sp.skippedCount,
+              noOp: true,
+              items: [],
+            } : {}),
+            revision: session.revision,
+            commitStats,
+          };
+        });
       }
 
       // Phase 2: import all media resources in one batched call.
@@ -1311,7 +1434,7 @@ export class DraftRuntimeClient {
         this._assertExpectedStateHash(session, batchExpectedStateHash, { stage: 'after_import' });
       }
 
-      // Phase 3: build final target_draft.xml starting from workingXml (which already has update_text applied).
+      // Phase 3: build final target_draft.xml starting from workingXml.
       const targetPath = join(session.workspaceDir, 'target_draft.xml');
       let xml = workingXml;
       const mainFragments = [];
@@ -1320,6 +1443,9 @@ export class DraftRuntimeClient {
       const expectedRefs = [];
       const expectedTexts = [];
       const expectedTextUpdates = [];
+      const expectedSubUpdates = [];
+      const expectedSubDeletions = [];
+      const expectedSubAdditions = [];
       let expectedCanvas = null;
 
       for (let i = 0; i < ops.length; i++) {
@@ -1413,6 +1539,125 @@ export class DraftRuntimeClient {
           }));
           expectedTexts.push(op.text);
           opResults.push({ type: 'add_text', text: op.text });
+        } else if (op.type === 'import_subtitles') {
+          const sp = subtitlePlanByIndex.get(i);
+          if (sp.noOp) {
+            opResults.push({
+              type: 'import_subtitles',
+              duplicateStatus: sp.duplicateStatus,
+              inputCount: sp.inputCount,
+              addedCount: 0,
+              skippedCount: sp.skippedCount,
+              noOp: true,
+              items: [],
+            });
+          } else {
+            const frags = sp.cues.map((c) => buildSubtitleXml({
+              id: c.xmlId, startMs: c.startMs, endMs: c.endMs, text: c.text, style: sp.style,
+            }));
+            xml = appendSubtitlesInXml(xml, frags);
+            expectedSubAdditions.push({ opResultIndex: opResults.length, cues: sp.cues });
+            opResults.push({
+              type: 'import_subtitles',
+              duplicateStatus: sp.duplicateStatus,
+              inputCount: sp.inputCount,
+              addedCount: sp.addedCount,
+              skippedCount: 0,
+              items: [],
+            });
+          }
+        } else if (op.type === 'update_subtitle') {
+          const sp = subtitlePlanByIndex.get(i);
+          const updated = updateSubtitleInXml(xml, {
+            targetXmlId: sp.xmlId,
+            ...(op.text !== undefined ? { text: op.text } : {}),
+            ...(op.startMs !== undefined ? { startMs: op.startMs } : {}),
+            ...(op.endMs !== undefined ? { endMs: op.endMs } : {}),
+          });
+          xml = updated.xml;
+          expectedSubUpdates.push({
+            segId: sp.segId,
+            xmlId: sp.xmlId,
+            expectedText: sp.newText,
+            expectedStartMs: sp.startMs,
+            expectedEndMs: sp.endMs,
+          });
+          opResults.push({
+            type: 'update_subtitle',
+            segId: sp.segId,
+            xmlId: sp.xmlId,
+            previousText: sp.previousText,
+            newText: sp.newText,
+            startMs: sp.startMs,
+            endMs: sp.endMs,
+          });
+        } else if (op.type === 'shift_subtitles') {
+          const sp = subtitlePlanByIndex.get(i);
+          for (const item of sp.items) {
+            const updated = updateSubtitleInXml(xml, {
+              targetXmlId: item.xmlId,
+              startMs: item.startMs,
+              endMs: item.endMs,
+            });
+            xml = updated.xml;
+            expectedSubUpdates.push({
+              segId: item.segId,
+              xmlId: item.xmlId,
+              expectedStartMs: item.startMs,
+              expectedEndMs: item.endMs,
+            });
+          }
+          opResults.push({
+            type: 'shift_subtitles',
+            offsetMs: sp.offsetMs,
+            shiftedCount: sp.items.length,
+            items: sp.items,
+          });
+        } else if (op.type === 'delete_subtitles') {
+          const sp = subtitlePlanByIndex.get(i);
+          xml = deleteSubtitlesInXml(xml, sp.deleted.map((d) => d.xmlId));
+          for (const d of sp.deleted) expectedSubDeletions.push(d);
+          opResults.push({
+            type: 'delete_subtitles',
+            deletedCount: sp.deleted.length,
+            deletedSegIds: sp.deleted.map((d) => d.segId),
+          });
+        } else if (op.type === 'replace_subtitles') {
+          const sp = subtitlePlanByIndex.get(i);
+          xml = deleteSubtitlesInXml(xml, sp.deleted.map((d) => d.xmlId));
+          for (const d of sp.deleted) expectedSubDeletions.push(d);
+          const frags = sp.cues.map((c) => buildSubtitleXml({
+            id: c.xmlId, startMs: c.startMs, endMs: c.endMs, text: c.text, style: sp.style,
+          }));
+          xml = appendSubtitlesInXml(xml, frags);
+          expectedSubAdditions.push({ opResultIndex: opResults.length, cues: sp.cues });
+          opResults.push({
+            type: 'replace_subtitles',
+            deletedCount: sp.deleted.length,
+            deletedSegIds: sp.deleted.map((d) => d.segId),
+            addedCount: sp.cues.length,
+            items: [],
+          });
+        } else if (op.type === 'set_subtitle_style') {
+          const sp = subtitlePlanByIndex.get(i);
+          for (const item of sp.items) {
+            const updated = updateSubtitleInXml(xml, {
+              targetXmlId: item.xmlId,
+              style: sp.style,
+            });
+            xml = updated.xml;
+            expectedSubUpdates.push({
+              segId: item.segId,
+              xmlId: item.xmlId,
+              expectedStyle: sp.style,
+            });
+          }
+          opResults.push({
+            type: 'set_subtitle_style',
+            updatedCount: sp.items.length,
+            segIds: sp.items.map((x) => x.segId),
+            style: sp.style,
+          });
         }
       }
 
@@ -1460,10 +1705,81 @@ export class DraftRuntimeClient {
           throw fail('DRAFT_READBACK_MISMATCH', `Batch apply missing text "${text}" in readback XML`);
         }
       }
-      if (expectedTextUpdates.length > 0) {
+
+      const needsStructuredReadback = expectedTextUpdates.length > 0 || expectedSubUpdates.length > 0 || expectedSubDeletions.length > 0 || expectedSubAdditions.length > 0;
+      if (needsStructuredReadback) {
         const readbackParsed = this.inspect();
         for (const upd of expectedTextUpdates) {
           this._verifyUpdatedTextReadback(readbackParsed, upd);
+        }
+        for (const del of expectedSubDeletions) {
+          const stillThere = readbackParsed.segments.some((s) => (del.segId ? s.segId === del.segId : s.xmlId === del.xmlId));
+          if (stillThere) {
+            throw fail('DRAFT_READBACK_MISMATCH', `Deleted subtitle ${del.segId || del.xmlId} is still present on readback`, { deleted: del });
+          }
+        }
+        for (const subUpd of expectedSubUpdates) {
+          const hits = subUpd.segId
+            ? readbackParsed.segments.filter((s) => s.type === 'subtitle' && s.segId === subUpd.segId)
+            : readbackParsed.segments.filter((s) => s.type === 'subtitle' && s.xmlId === subUpd.xmlId);
+          if (hits.length !== 1) {
+            throw fail('DRAFT_READBACK_MISMATCH', `Updated subtitle ${subUpd.segId || subUpd.xmlId} missing or duplicated on readback (found ${hits.length})`, { target: subUpd });
+          }
+          const seg = hits[0];
+          if (subUpd.expectedText !== undefined && seg.text !== subUpd.expectedText) {
+            throw fail('DRAFT_READBACK_MISMATCH', `Updated subtitle ${subUpd.segId || subUpd.xmlId} text mismatch: expected "${subUpd.expectedText}", got "${seg.text}"`);
+          }
+          if (subUpd.expectedStartMs !== undefined && Math.abs(seg.startMs - subUpd.expectedStartMs) > 40) {
+            throw fail('DRAFT_READBACK_MISMATCH', `Updated subtitle ${subUpd.segId || subUpd.xmlId} startMs mismatch: expected ${subUpd.expectedStartMs}, got ${seg.startMs}`);
+          }
+          if (subUpd.expectedEndMs !== undefined && Math.abs(seg.endMs - subUpd.expectedEndMs) > 40) {
+            throw fail('DRAFT_READBACK_MISMATCH', `Updated subtitle ${subUpd.segId || subUpd.xmlId} endMs mismatch: expected ${subUpd.expectedEndMs}, got ${seg.endMs}`);
+          }
+        }
+        if (expectedSubAdditions.length > 0) {
+          const beforeSegIds = new Set(parsedBefore.segments.filter((s) => s.type === 'subtitle' && s.segId).map((s) => s.segId));
+          const remainingNew = readbackParsed.segments.filter((s) => s.type === 'subtitle' && (!s.segId || !beforeSegIds.has(s.segId)));
+          const claimed = new Set();
+          for (const addGroup of expectedSubAdditions) {
+            const mappedItems = [];
+            let maxTimeDeltaMs = 0;
+            for (const cue of addGroup.cues) {
+              // Match by exact text and closest startMs/endMs (tolerating <=40ms ~1-frame quantization)
+              let bestIdx = -1;
+              let bestDelta = Infinity;
+              for (let idx = 0; idx < remainingNew.length; idx++) {
+                if (claimed.has(idx)) continue;
+                const cand = remainingNew[idx];
+                if (cand.text !== cue.text) continue;
+                const dStart = Math.abs((cand.startMs ?? 0) - cue.startMs);
+                const dEnd = Math.abs((cand.endMs ?? 0) - cue.endMs);
+                const d = Math.max(dStart, dEnd);
+                if (d < bestDelta) { bestDelta = d; bestIdx = idx; }
+              }
+              if (bestIdx < 0 || bestDelta > 50) {
+                throw fail('DRAFT_READBACK_MISMATCH', `Imported subtitle cue #${cue.sourceIndex} ("${cue.text}", ${cue.startMs}-${cue.endMs}ms) not found in native readback`, { cue, bestDelta });
+              }
+              claimed.add(bestIdx);
+              const matchedSeg = remainingNew[bestIdx];
+              if (bestDelta > maxTimeDeltaMs) maxTimeDeltaMs = bestDelta;
+              mappedItems.push({
+                sourceIndex: cue.sourceIndex,
+                segId: matchedSeg.segId,
+                xmlId: matchedSeg.xmlId,
+                inputStartMs: cue.startMs,
+                inputEndMs: cue.endMs,
+                actualStartMs: matchedSeg.startMs,
+                actualEndMs: matchedSeg.endMs,
+                deltaStartMs: matchedSeg.startMs - cue.startMs,
+                deltaEndMs: matchedSeg.endMs - cue.endMs,
+                text: matchedSeg.text,
+              });
+            }
+            const targetRes = opResults[addGroup.opResultIndex];
+            targetRes.items = mappedItems;
+            targetRes.actualCount = mappedItems.length;
+            targetRes.maxTimeDeltaMs = maxTimeDeltaMs;
+          }
         }
       }
 
@@ -1472,7 +1788,7 @@ export class DraftRuntimeClient {
       return opResults.map((r) => ({
         ...r,
         revision: session.revision,
-        ...(r.type === 'update_text' ? { contentVerified: true } : { refVerified: true }),
+        ...(r.type === 'update_text' || SUBTITLE_OP_TYPES.has(r.type) ? { contentVerified: true } : { refVerified: true }),
         commitStats,
         ...(warnings.length ? { warnings } : {}),
         committedBytes: applied.committed.bytes,

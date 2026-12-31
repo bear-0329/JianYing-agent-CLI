@@ -27,13 +27,33 @@ export {
   resolvePlainTextTarget,
   updatePlainTextInXml,
   diffDraftSegments,
+  filterDraftInspection,
   extractSelectionManifest,
   escapeXmlAttrValue,
   parseXmlElementTree,
 } from './draft-xml.mjs';
 export {
+  parseSrt,
+  serializeSrt,
+  formatSrtTimestamp,
+  normalizeSubtitleCues,
+} from './subtitle-srt.mjs';
+export {
+  ALLOWED_SUBTITLE_STYLE_KEYS,
+  DEFAULT_SUBTITLE_STYLE,
+  validateSubtitleStyle,
+  buildSubtitleXml,
+  resolveSubtitleTarget,
+  updateSubtitleInXml,
+  deleteSubtitlesInXml,
+  appendSubtitlesInXml,
+  planSubtitleOperations,
+} from './subtitle-xml.mjs';
+export {
   inspectDraft,
   inspectDraftDirect,
+  preflightDraftOperations,
+  exportSubtitlesSrt,
   editDraftDirect,
   runDirectEditTask,
   runDirectEditAndExport,
