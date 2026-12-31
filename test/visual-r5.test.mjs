@@ -196,7 +196,7 @@ test('R5 runtime: mixed batch (adjust + filter + blur effect + update_text) uses
     // Bad slider key fails AFTER bind BEFORE apply/write!
     await assert.rejects(
       () => client.applyBatch([
-        { type: 'add_effect', scope: 'range', startMs: 1000, durationMs: 1000, applyType: 'main', platformResourceId: BLUR_EFFECT_ID, sliderParams: { wrong_slider: 50 }, expectedStateHash: h },
+        { type: 'add_effect', scope: 'range', startMs: 1000, durationMs: 1000, applyType: 'global', platformResourceId: BLUR_EFFECT_ID, sliderParams: { wrong_slider: 50 }, expectedStateHash: h },
       ]),
       (e) => e.code === 'UNDECLARED_SLIDER_PARAM',
     );
@@ -207,7 +207,7 @@ test('R5 runtime: mixed batch (adjust + filter + blur effect + update_text) uses
     const res = await client.applyBatch([
       { type: 'set_adjustments', segIds: ['V1'], patch: { brightness: 20 }, expectedStateHash: h },
       { type: 'add_filter', scope: 'clip', hostSegId: 'V2', platformResourceId: BW_FILTER_ID, intensity: 70 },
-      { type: 'add_effect', scope: 'range', startMs: 500, durationMs: 1500, applyType: 'main', platformResourceId: BLUR_EFFECT_ID, sliderParams: { effects_adjust_blur: 50 } },
+      { type: 'add_effect', scope: 'range', startMs: 500, durationMs: 1500, applyType: 'global', platformResourceId: BLUR_EFFECT_ID, sliderParams: { effects_adjust_blur: 50 } },
       { type: 'update_text', target: { segId: 'T1' }, expectedText: 'Title', newText: 'New Title' },
     ]);
     assert.equal(res.length, 4);

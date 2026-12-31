@@ -230,7 +230,7 @@ test('R5-0.2: full cutpoint readback rejects right swap, xmlId reuse, missing re
           ]));
         },
       });
-      const res = await client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500, expectedStateHash: h });
+      const res = await client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500, fps: 30, expectedStateHash: h });
       assert.equal(res.segIdReassigned, true);
       assert.equal(res.oldSegId, 'SEG-1');
       assert.equal(res.newSegId, 'SEG-1-NEW-UUID');

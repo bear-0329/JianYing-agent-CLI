@@ -507,13 +507,18 @@ test('R3-C: DraftRuntimeClient.relinkMaterial executes atomic relink and rejects
   assert.equal(state.applies, 0);
   assert.equal(state.writes, 0);
 
-  // Positive: atomic relink succeeds in 1 apply / 1 write
+  // Positive: atomic relink succeeds in 1 apply / 1 write (with R6-0.5 baselineManifest)
   const relRes = await client.relinkMaterial({
     projectId: 'p-rel',
     targetSegIds: ['SEG-V1', 'SEG-V3'],
     newFilePath: newPath,
     expectedNewSha256: sha,
     expectedStateHash: inv0.state.stateHash,
+    baselineManifest: {
+      projectId: 'p-rel',
+      timelineId: null,
+      files: [{ sha256: sha, segmentIds: ['SEG-V1', 'SEG-V3'], assetRefs: ['video1'] }],
+    },
   });
   assert.equal(relRes.readbackVerified, true);
   assert.equal(relRes.newAssetRef, 'video2');

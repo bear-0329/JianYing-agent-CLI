@@ -48,6 +48,38 @@ function extractSliderParams(node) {
 }
 
 /**
+ * Convert readback slider params to panel units using ONLY the bound resource's
+ * real declared `valueRange` and `engineValueRange`. Never guesses `* 100`.
+ */
+export function convertSliderParamsToPanel(rawSliderParams, sliderValueUnit = 'panel', declaredSliderParams = [], { resourceId = null } = {}) {
+  const entries = Object.entries(rawSliderParams || {});
+  if (entries.length === 0) return {};
+  if (sliderValueUnit !== 'engine') {
+    return validateSliderParamsAgainstMetadata(rawSliderParams, declaredSliderParams, { resourceId });
+  }
+  const declaredByKey = new Map();
+  for (const sp of declaredSliderParams || []) {
+    if (sp && typeof sp.key === 'string' && sp.key.trim()) declaredByKey.set(sp.key.trim(), sp);
+  }
+  const panelOut = {};
+  for (const [key, val] of entries) {
+    if (typeof val !== 'number' || !Number.isFinite(val)) {
+      throw fail('UNVERIFIED_SLIDER_UNIT_CONVERSION', `Engine slider value for "${key}" is not finite (${JSON.stringify(val)})`, { key, resourceId });
+    }
+    const spec = declaredByKey.get(key);
+    const pRange = Array.isArray(spec?.valueRange) ? spec.valueRange : (Array.isArray(spec?.value_range) ? spec.value_range : null);
+    const eRange = Array.isArray(spec?.engineValueRange) ? spec.engineValueRange : (Array.isArray(spec?.engine_value_range) ? spec.engine_value_range : null);
+    if (!pRange || pRange.length !== 2 || !eRange || eRange.length !== 2 || !Number.isFinite(pRange[0]) || !Number.isFinite(pRange[1]) || !Number.isFinite(eRange[0]) || !Number.isFinite(eRange[1]) || eRange[1] === eRange[0]) {
+      throw fail('UNVERIFIED_SLIDER_UNIT_CONVERSION', `Cannot convert engine-unit slider "${key}" for resource ${resourceId || 'unknown'} without both declared valueRange and engineValueRange`, { key, resourceId });
+    }
+    const mapped = pRange[0] + ((val - eRange[0]) / (eRange[1] - eRange[0])) * (pRange[1] - pRange[0]);
+    const rounded = Math.round(mapped * 1000) / 1000;
+    panelOut[key] = Object.is(rounded, -0) ? 0 : rounded;
+  }
+  return panelOut;
+}
+
+/**
  * Strictly validate effect/filter slider params against the EXACT bound resource's
  * declared `metadata.slider_params`. Never guesses keys or accepts unverified `intensity`.
  */

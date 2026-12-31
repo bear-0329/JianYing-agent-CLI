@@ -1125,6 +1125,9 @@ export async function relinkMaterial({
   newFilePath,
   expectedNewSha256,
   expectedStateHash,
+  baselineManifest = null,
+  allowCrossProjectManifest = false,
+  expectedSourceProjectId = null,
   searchRoots = null,
   openAfter = false,
   workspaceDir,
@@ -1184,6 +1187,10 @@ export async function relinkMaterial({
       newFilePath,
       expectedNewSha256,
       expectedStateHash,
+      baselineManifest,
+      allowCrossProjectManifest,
+      expectedSourceProjectId,
+      searchRoots,
     });
   } finally {
     if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }

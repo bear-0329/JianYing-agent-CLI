@@ -151,6 +151,7 @@ export function parseBlueprintDraft({
   idMap = [],
   resourceMap = [],
   selectionIndex = null,
+  blueprintMeta = null,
   draftInfoHash = null,
   canonicalDraftInfoPath = null,
   canonicalSource = null,
@@ -371,6 +372,21 @@ export function parseBlueprintDraft({
         volume: parseFiniteNum(node.attrs.volume),
         fade: fadeEl ? { inMs: parseFiniteNum(fadeEl.attrs.in), outMs: parseFiniteNum(fadeEl.attrs.out) } : null,
         keyframeCount: keyframesEl ? keyframesEl.children.filter((c) => c.tag === 'keyframe').length : 0,
+        keyframes: keyframesEl
+          ? keyframesEl.children
+              .filter((c) => c.tag === 'keyframe')
+              .map((kf) => ({
+                timeMs: parseFiniteNum(kf.attrs.time),
+                volume: parseFiniteNum(kf.attrs.volume),
+                volumeDb: parseFiniteNum(kf.attrs.volume_db),
+                alpha: parseFiniteNum(kf.attrs.alpha),
+                x: parseFiniteNum(kf.attrs.x),
+                y: parseFiniteNum(kf.attrs.y),
+                scale: parseFiniteNum(kf.attrs.scale),
+                rotation: parseFiniteNum(kf.attrs.rotation),
+                rawAttrs: { ...kf.attrs },
+              }))
+          : [],
         transform: transformEl ? { ...transformEl.attrs } : null,
         ...(tag === 'video' || tag === 'image' ? { transition, adjust, localFilters, localEffects } : {}),
         ...(isTextLike ? {
@@ -446,6 +462,18 @@ export function parseBlueprintDraft({
   const manifest = extractSelectionManifest(selectionIndex);
   const totalDurationMs = maxEndMs;
   const normalizedHash = typeof draftInfoHash === 'string' && draftInfoHash.trim() ? draftInfoHash.trim() : null;
+  const tbNum = Number(blueprintMeta?.frame_rate_numerator ?? blueprintMeta?.frameRateNumerator);
+  const tbDen = Number(blueprintMeta?.frame_rate_denominator ?? blueprintMeta?.frameRateDenominator);
+  const tbValid = Number.isInteger(tbNum) && tbNum > 0 && Number.isInteger(tbDen) && tbDen > 0;
+  const timebase = {
+    verified: tbValid,
+    frameRateNumerator: tbValid ? tbNum : null,
+    frameRateDenominator: tbValid ? tbDen : null,
+    fps: tbValid ? (tbNum / tbDen) : null,
+    fraction: tbValid ? `${tbNum}/${tbDen}` : null,
+    frameDurationMs: tbValid ? (1000 * tbDen / tbNum) : null,
+    source: tbValid ? 'blueprint_json' : 'unavailable',
+  };
 
   return {
     projectId,
@@ -456,6 +484,7 @@ export function parseBlueprintDraft({
       height,
       source: width !== null && height !== null ? 'direct' : 'unknown',
     },
+    timebase,
     timing: {
       unit: 'ms',
       usPerMs: 1000,

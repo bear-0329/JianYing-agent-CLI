@@ -61,6 +61,7 @@ import {
 import { applyAdjustXmlMutations } from './color-adjustment.mjs';
 import {
   applyVisualEffectXmlMutations,
+  convertSliderParamsToPanel,
   validateSliderParamsAgainstMetadata,
 } from './visual-effects.mjs';
 import {
@@ -863,6 +864,16 @@ export class DraftRuntimeClient {
     return readWorkspaceMapsWithDiagnostics(session.workspaceDir);
   }
 
+  _readBlueprintMeta(session) {
+    try {
+      const p = join(session.workspaceDir, 'blueprint.json');
+      if (!existsSync(p)) return null;
+      return JSON.parse(readFileSync(p, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
   _assertExpectedStateHash(session, expectedStateHash, { stage = 'precheck' } = {}) {
     if (expectedStateHash === undefined) return;
     if (typeof expectedStateHash !== 'string' || !expectedStateHash.trim()) {
@@ -944,6 +955,7 @@ export class DraftRuntimeClient {
     }
     const xml = this.readXml();
     const { idMap, resourceMap, selectionIndex } = this._readWorkspaceMaps(session);
+    const blueprintMeta = this._readBlueprintMeta(session);
     const hashAfter = this._readDraftInfoHash(session);
     if (hashBefore !== hashAfter) {
       throw fail('DRAFT_STATE_STALE', 'Canonical draft_info.json changed while reading workspace files', {
@@ -957,6 +969,7 @@ export class DraftRuntimeClient {
       idMap,
       resourceMap,
       selectionIndex,
+      blueprintMeta,
       draftInfoHash: hashAfter,
       canonicalDraftInfoPath: session.draftInfoPath,
       canonicalSource: session.canonicalSource,
@@ -1040,6 +1053,10 @@ export class DraftRuntimeClient {
     newFilePath,
     expectedNewSha256,
     expectedStateHash,
+    baselineManifest = null,
+    allowCrossProjectManifest = false,
+    expectedSourceProjectId = null,
+    searchRoots = null,
   } = {}) {
     if (!Array.isArray(targetSegIds) || targetSegIds.length === 0) {
       throw fail('INVALID_OPTIONS', '"targetSegIds" must be a non-empty array of segment UUIDs');
@@ -1053,6 +1070,19 @@ export class DraftRuntimeClient {
     }
     const wantedSha = expectedNewSha256.trim().toLowerCase();
     const absNewPath = assertExistingAbsoluteFile(newFilePath, 'newFilePath');
+    if (Array.isArray(searchRoots) && searchRoots.length > 0) {
+      const realCand = canonicalizeLocalPath(absNewPath).canonicalPath;
+      const inside = searchRoots.some((r) => {
+        if (typeof r !== 'string' || !isAbsolute(r) || !existsSync(r)) return false;
+        const base = canonicalizeLocalPath(r).canonicalPath;
+        return realCand === base || realCand.startsWith(`${base}/`);
+      });
+      if (!inside) {
+        throw fail('RELINK_OUTSIDE_SEARCH_ROOTS', `Candidate file "${absNewPath}" is outside allowed searchRoots`, {
+          newFilePath: absNewPath, searchRoots,
+        });
+      }
+    }
 
     const session = await this._ensureWorkspaceFresh();
     const trace = this._beginTrace('relinkMaterial', session);
@@ -1094,6 +1124,93 @@ export class DraftRuntimeClient {
           });
         }
         targetUsages.push(u);
+      }
+
+      // R6-0.5: ALL targetSegIds in one relink MUST share a single source file/resource identity.
+      const distinctSourceKeys = new Set(targetUsages.map((u) => u.fileKey || u.assetRef));
+      if (distinctSourceKeys.size > 1) {
+        trace.errorCode = 'RELINK_MIXED_SOURCE_SEGMENTS';
+        throw fail('RELINK_MIXED_SOURCE_SEGMENTS', `targetSegIds mix multiple distinct source materials (${Array.from(distinctSourceKeys).join(', ')}); relink one source identity at a time`, {
+          stage: 'precheck', distinctSourceKeys: Array.from(distinctSourceKeys), trace: this._snapshotCommitStats(trace),
+        });
+      }
+
+      // R6-0.5: Check segment fingerprint uniqueness BEFORE applying so post-relink UUID reassignment cannot be ambiguous.
+      const segCompositeFp = (u) => [u.nodeType, u.container, u.trackRef ?? '', u.order ?? '', u.startMs ?? '', u.timelineDurationMs ?? '', u.materialStartMs ?? '', u.speed ?? ''].join('|');
+      const allDirectBefore = invBefore.usages.filter((u) => u.isDirectMedia);
+      for (const tu of targetUsages) {
+        const fp = segCompositeFp(tu);
+        const dupCount = allDirectBefore.filter((x) => segCompositeFp(x) === fp).length;
+        if (dupCount > 1) {
+          trace.errorCode = 'RELINK_AMBIGUOUS_SEGMENT';
+          throw fail('RELINK_AMBIGUOUS_SEGMENT', `Target segment segId="${tu.segId}" shares an identical composite fingerprint with ${dupCount - 1} other segment(s); refusing ambiguous relink`, {
+            stage: 'precheck', segId: tu.segId, fingerprint: fp, dupCount, trace: this._snapshotCommitStats(trace),
+          });
+        }
+      }
+
+      // R6-0.5: Authoritative SOURCE fingerprint verification (NEVER let caller self-certify a wrong file).
+      let verifiedSourceSha256 = null;
+      let sourceFingerprintBasis = null;
+      if (baselineManifest && typeof baselineManifest === 'object') {
+        const mPid = baselineManifest.projectId ?? null;
+        if (mPid && projectId && mPid !== projectId) {
+          if (!(allowCrossProjectManifest === true && expectedSourceProjectId === mPid)) {
+            trace.errorCode = 'RELINK_MANIFEST_PROJECT_MISMATCH';
+            throw fail('RELINK_MANIFEST_PROJECT_MISMATCH', `baselineManifest.projectId (${mPid}) does not match target projectId (${projectId})`, {
+              stage: 'precheck', manifestProjectId: mPid, targetProjectId: projectId, trace: this._snapshotCommitStats(trace),
+            });
+          }
+        }
+        const mTid = baselineManifest.timelineId ?? null;
+        if (mTid && session.timelineId && mTid !== session.timelineId && !allowCrossProjectManifest) {
+          trace.errorCode = 'RELINK_MANIFEST_TIMELINE_MISMATCH';
+          throw fail('RELINK_MANIFEST_TIMELINE_MISMATCH', `baselineManifest.timelineId (${mTid}) does not match target timelineId (${session.timelineId})`, {
+            stage: 'precheck', manifestTimelineId: mTid, targetTimelineId: session.timelineId, trace: this._snapshotCommitStats(trace),
+          });
+        }
+        const mFiles = Array.isArray(baselineManifest.files) ? baselineManifest.files : [];
+        const srcFileRec = invBefore.files.find((f) => f.fileKey === targetUsages[0].fileKey || f.assetRefs.includes(targetUsages[0].assetRef)) || null;
+        const matchedEntries = mFiles.filter((mf) => {
+          if (!mf || typeof mf.sha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(mf.sha256)) return false;
+          const bySeg = Array.isArray(mf.segmentIds) && targetUsages.every((tu) => mf.segmentIds.includes(tu.segId));
+          const byRef = Array.isArray(mf.assetRefs) && mf.assetRefs.includes(targetUsages[0].assetRef);
+          const byPath = srcFileRec && (mf.canonicalPath === srcFileRec.canonicalPath || (Array.isArray(mf.originalPaths) && srcFileRec.originalPaths.some((p) => mf.originalPaths.includes(p))));
+          return bySeg || byRef || byPath;
+        });
+        const uniqueManifestShas = Array.from(new Set(matchedEntries.map((m) => m.sha256.toLowerCase())));
+        if (uniqueManifestShas.length === 1) {
+          verifiedSourceSha256 = uniqueManifestShas[0];
+          sourceFingerprintBasis = 'baseline_manifest';
+        } else if (uniqueManifestShas.length > 1) {
+          trace.errorCode = 'RELINK_MANIFEST_AMBIGUOUS';
+          throw fail('RELINK_MANIFEST_AMBIGUOUS', `baselineManifest matched conflicting SHA-256 values for target material`, {
+            stage: 'precheck', matchedShas: uniqueManifestShas, trace: this._snapshotCommitStats(trace),
+          });
+        }
+      }
+      if (!verifiedSourceSha256) {
+        // Fall back to live hashing of the original source file ONLY if it is still readable on disk.
+        const srcFileRec = invBefore.files.find((f) => f.fileKey === targetUsages[0].fileKey || f.assetRefs.includes(targetUsages[0].assetRef)) || null;
+        const origPath = srcFileRec?.canonicalPath || srcFileRec?.originalPaths?.[0] || null;
+        if (origPath && existsSync(origPath)) {
+          try {
+            verifiedSourceSha256 = (await hashFileSha256(origPath)).toLowerCase();
+            sourceFingerprintBasis = 'live_source_file';
+          } catch { /* unreadable */ }
+        }
+      }
+      if (!verifiedSourceSha256) {
+        trace.errorCode = 'RELINK_SOURCE_FINGERPRINT_UNVERIFIED';
+        throw fail('RELINK_SOURCE_FINGERPRINT_UNVERIFIED', 'Original source file is unavailable and no matching baselineManifest fingerprint was provided; refusing unverified relink', {
+          stage: 'precheck', targetSegIds: uniqueSegIds, trace: this._snapshotCommitStats(trace),
+        });
+      }
+      if (verifiedSourceSha256 !== wantedSha) {
+        trace.errorCode = 'RELINK_SOURCE_CANDIDATE_MISMATCH';
+        throw fail('RELINK_SOURCE_CANDIDATE_MISMATCH', `Candidate SHA-256 (${wantedSha}) does not match verified source fingerprint (${verifiedSourceSha256} via ${sourceFingerprintBasis})`, {
+          stage: 'precheck', verifiedSourceSha256, sourceFingerprintBasis, candidateSha256: wantedSha, trace: this._snapshotCommitStats(trace),
+        });
       }
 
       // Import the replacement file in the current workspace via native resource command
@@ -1664,12 +1781,14 @@ export class DraftRuntimeClient {
         throw fail('DRAFT_APPLY_FAILED', 'Cannot locate <draft> root element in blueprint XML');
       }
       const { idMap, resourceMap, selectionIndex } = this._readWorkspaceMaps(session);
+      const blueprintMeta = this._readBlueprintMeta(session);
       const draftInfoHash = this._readDraftInfoHash(session);
       const parsedBefore = parseBlueprintDraft({
         xml: baseXml,
         idMap,
         resourceMap,
         selectionIndex,
+        blueprintMeta,
         draftInfoHash,
         canonicalDraftInfoPath: session.draftInfoPath,
         canonicalSource: session.canonicalSource,
@@ -2190,7 +2309,12 @@ export class DraftRuntimeClient {
               assetRef,
               platformResourceId: tp.platformResourceId,
               requestedDurationMs: tp.requestedDurationMs,
-              fps: Number.isFinite(op.fps) && op.fps > 0 ? op.fps : 30,
+              fps: Number.isFinite(op.fps) && op.fps > 0
+                ? op.fps
+                : (parsedBefore.timebase?.verified ? parsedBefore.timebase.fps : null),
+              fpsSource: Number.isFinite(op.fps) && op.fps > 0
+                ? 'explicit_op'
+                : (parsedBefore.timebase?.source ?? 'unavailable'),
             });
             opResults.push({
               type: op.type,
@@ -2225,7 +2349,12 @@ export class DraftRuntimeClient {
               ...(assetRef !== undefined ? { assetRef } : {}),
               platformResourceId: tp.platformResourceId,
               requestedDurationMs: tp.requestedDurationMs,
-              fps: Number.isFinite(op.fps) && op.fps > 0 ? op.fps : 30,
+              fps: Number.isFinite(op.fps) && op.fps > 0
+                ? op.fps
+                : (parsedBefore.timebase?.verified ? parsedBefore.timebase.fps : null),
+              fpsSource: Number.isFinite(op.fps) && op.fps > 0
+                ? 'explicit_op'
+                : (parsedBefore.timebase?.source ?? 'unavailable'),
             });
             opResults.push({
               type: op.type,
@@ -2313,6 +2442,9 @@ export class DraftRuntimeClient {
               platformResourceId: vp.platformResourceId ?? null,
               intensity: vp.intensity,
               applyType: vp.applyType,
+              startMs: vp.startMs,
+              durationMs: vp.durationMs,
+              declaredSliderParams: bound?.sliderParams || [],
               sliderParams: vp.sliderParams || null,
             });
             opResults.push({
@@ -2503,12 +2635,13 @@ export class DraftRuntimeClient {
                 expTr, actualPlatformResourceId: realPlatformId,
               });
             }
-            const effectiveFps = expTr.fps || 30;
-            const frameToleranceMs = Math.ceil(1000 / effectiveFps) + 2;
+            const hasVerifiedFps = Number.isFinite(expTr.fps) && expTr.fps > 0;
+            const effectiveFps = hasVerifiedFps ? expTr.fps : null;
+            const frameToleranceMs = hasVerifiedFps ? Math.round((1000 / effectiveFps + 1.5) * 1000) / 1000 : 1;
             const actualDurationMs = leftSeg.transition.durationMs;
             if (actualDurationMs === null || Math.abs(actualDurationMs - expTr.requestedDurationMs) > frameToleranceMs) {
-              throw failReadback(`Transition duration mismatch on segment ${expTr.leftSegId}: requested ${expTr.requestedDurationMs}ms, got ${actualDurationMs}ms (tolerance=${frameToleranceMs}ms @ ${effectiveFps}fps)`, {
-                expTr, actualDurationMs, fps: effectiveFps, frameToleranceMs,
+              throw failReadback(`Transition duration mismatch on segment ${expTr.leftSegId}: requested ${expTr.requestedDurationMs}ms, got ${actualDurationMs}ms (tolerance=${frameToleranceMs}ms @ ${effectiveFps ?? 'unverified'}fps)`, {
+                expTr, actualDurationMs, fps: effectiveFps, fpsSource: expTr.fpsSource ?? 'unavailable', timebaseVerified: hasVerifiedFps, frameToleranceMs,
               });
             }
             targetRes.transitionXmlId = leftSeg.transition.xmlId;
@@ -2519,12 +2652,14 @@ export class DraftRuntimeClient {
             targetRes.durationDeltaMs = Math.round((actualDurationMs - expTr.requestedDurationMs) * 1000) / 1000;
             targetRes.durationSnapped = Math.abs(actualDurationMs - expTr.requestedDurationMs) > 0.01;
             targetRes.fps = effectiveFps;
+            targetRes.fpsSource = expTr.fpsSource ?? 'unavailable';
+            targetRes.timebaseVerified = hasVerifiedFps;
             targetRes.frameToleranceMs = frameToleranceMs;
             targetRes.oldSegId = expTr.leftSegId;
             targetRes.newSegId = leftSeg.segId;
             targetRes.rightSegId = rightSeg.segId;
             targetRes.segIdReassigned = leftReassigned || rightReassigned;
-            targetRes.cutpointVerified = true;
+            targetRes.cutpointVerified = hasVerifiedFps;
             targetRes.stateHashAfter = readbackStateHash;
           }
         }
@@ -2548,23 +2683,113 @@ export class DraftRuntimeClient {
           tr.stateHashAfter = readbackStateHash;
           tr.actualExplicit = actualExplicit;
         }
+        const resMapByRef = new Map();
+        const afterMapsForVisual = this._readWorkspaceMaps(session);
+        for (const rm of afterMapsForVisual.resourceMap || []) {
+          if (rm && typeof rm.asset_id === 'string') resMapByRef.set(rm.asset_id, rm);
+        }
+        const readbackTimeTolMs = parsedBefore.timebase?.verified
+          ? (1000 / parsedBefore.timebase.fps) + 1.5
+          : 1;
         for (const expV of expectedVisuals) {
           const list = expV.kind === 'filter' ? (readbackParsed.filters || []) : (readbackParsed.effects || []);
           const tr = opResults[expV.opResultIndex];
+          const requestedSnapshot = {
+            kind: expV.kind,
+            scope: expV.scope,
+            action: expV.action,
+            hostSegId: expV.hostSegId ?? null,
+            segId: expV.segId ?? null,
+            platformResourceId: expV.platformResourceId ?? null,
+            applyType: expV.applyType ?? null,
+            intensity: expV.intensity ?? null,
+            startMs: expV.startMs ?? null,
+            durationMs: expV.durationMs ?? null,
+            sliderParams: expV.sliderParams ?? null,
+          };
           if (expV.action === 'remove') {
             const stillPresent = expV.scope === 'range'
-              ? list.some((x) => x.scope === 'range' && ((expV.segId && x.segId === expV.segId) || (expV.xmlId && x.xmlId === expV.xmlId)))
+              ? list.some((x) => x.scope === 'range' && ((expV.segId && x.segId === expV.segId) || (!expV.segId && expV.xmlId && x.xmlId === expV.xmlId)))
               : list.some((x) => x.scope === 'clip' && x.hostSegId === expV.hostSegId && (!expV.platformResourceId || x.platformResourceId === expV.platformResourceId));
-            if (stillPresent) throw failReadback(`Removed ${expV.kind} (${expV.scope}) is still present on readback`, { expV });
+            if (stillPresent) {
+              throw failReadback(`Removed ${expV.kind} (${expV.scope}) is still present on readback`, { requested: requestedSnapshot, expV });
+            }
             tr.removed = true;
             tr.visualVerified = true;
             tr.stateHashAfter = readbackStateHash;
           } else {
-            const hit = expV.scope === 'range'
-              ? list.find((x) => x.scope === 'range' && ((expV.segId && x.segId === expV.segId) || (expV.xmlId && x.xmlId === expV.xmlId)))
-              : list.find((x) => x.scope === 'clip' && x.hostSegId === expV.hostSegId && (!expV.platformResourceId || x.platformResourceId === expV.platformResourceId));
-            if (!hit) throw failReadback(`Expected ${expV.kind} (${expV.scope}) missing on readback`, { expV });
+            let matches;
+            if (expV.scope === 'range') {
+              matches = list.filter((x) => x.scope === 'range' && (
+                (expV.segId && x.segId === expV.segId)
+                || (expV.xmlId && x.xmlId === expV.xmlId)
+                || (!expV.segId && expV.platformResourceId && x.platformResourceId === expV.platformResourceId && expV.startMs !== undefined && Math.abs((x.startMs ?? -999999) - expV.startMs) <= readbackTimeTolMs)
+              ));
+            } else {
+              matches = list.filter((x) => x.scope === 'clip' && x.hostSegId === expV.hostSegId && (!expV.platformResourceId || x.platformResourceId === expV.platformResourceId));
+            }
+            if (matches.length !== 1) {
+              throw failReadback(`Expected exactly 1 ${expV.kind} (${expV.scope}) on readback, found ${matches.length}`, {
+                requested: requestedSnapshot, foundCount: matches.length, actualCandidates: matches,
+              });
+            }
+            const hit = matches[0];
+            const diff = {};
+            // 1) Resource map real identity & type check (zero backfill)
+            const rmEntry = hit.assetRef ? resMapByRef.get(hit.assetRef) : null;
+            if (!rmEntry) {
+              diff.resourceMap = { requested: expV.platformResourceId, actual: null };
+            } else {
+              if (rmEntry.type !== expV.kind) diff.resourceType = { requested: expV.kind, actual: rmEntry.type };
+              const realPlatId = (typeof rmEntry.resource_id === 'string' && rmEntry.resource_id.trim())
+                ? rmEntry.resource_id.trim()
+                : (typeof rmEntry.lyra_resource === 'string' && rmEntry.lyra_resource.startsWith('vimo://') ? rmEntry.lyra_resource.slice('vimo://'.length).trim() : null);
+              if (expV.platformResourceId && realPlatId !== expV.platformResourceId) {
+                diff.platformResourceId = { requested: expV.platformResourceId, actual: realPlatId };
+              }
+            }
+            // 2) Scope & applyType check
+            if (hit.scope !== expV.scope) diff.scope = { requested: expV.scope, actual: hit.scope };
+            if (expV.kind === 'effect' && expV.scope === 'range' && expV.applyType !== undefined && hit.applyType !== expV.applyType) {
+              diff.applyType = { requested: expV.applyType, actual: hit.applyType };
+            }
+            // 3) Intensity check (filters)
+            if (expV.kind === 'filter' && expV.intensity !== undefined) {
+              if (hit.intensity === null || Math.abs(hit.intensity - expV.intensity) > 0.05) {
+                diff.intensity = { requested: expV.intensity, actual: hit.intensity };
+              }
+            }
+            // 4) Time check
+            if (expV.startMs !== undefined && (hit.startMs === null || hit.startMs === undefined || Math.abs(hit.startMs - expV.startMs) > readbackTimeTolMs)) {
+              diff.startMs = { requested: expV.startMs, actual: hit.startMs ?? null, toleranceMs: readbackTimeTolMs };
+            }
+            if (expV.durationMs !== undefined && (hit.durationMs === null || hit.durationMs === undefined || Math.abs(hit.durationMs - expV.durationMs) > readbackTimeTolMs)) {
+              diff.durationMs = { requested: expV.durationMs, actual: hit.durationMs ?? null, toleranceMs: readbackTimeTolMs };
+            }
+            // 5) Slider params check (panel or verified engine->panel conversion)
+            if (expV.kind === 'effect' && expV.sliderParams && Object.keys(expV.sliderParams).length > 0) {
+              let actualPanelSliders = hit.sliderParams || {};
+              if (hit.sliderValueUnit === 'engine') {
+                actualPanelSliders = convertSliderParamsToPanel(hit.rawSliderParams || hit.sliderParams, 'engine', expV.declaredSliderParams || [], { resourceId: expV.platformResourceId });
+              }
+              for (const [sk, sv] of Object.entries(expV.sliderParams)) {
+                const av = actualPanelSliders[sk];
+                if (av === undefined || !Number.isFinite(av) || Math.abs(av - sv) > 0.05) {
+                  diff[`sliderParams.${sk}`] = { requested: sv, actual: av ?? null, unit: hit.sliderValueUnit };
+                }
+              }
+            }
+            if (Object.keys(diff).length > 0) {
+              throw failReadback(`${expV.kind} (${expV.scope}) post-commit readback mismatch: ${Object.keys(diff).join(', ')}`, {
+                requested: requestedSnapshot,
+                actual: hit,
+                diff,
+                recoveryHint: 'Changes are persisted on disk (persisted:true); inspect the draft before making a corrective edit. Do NOT blindly replay.',
+              });
+            }
+            tr.requested = requestedSnapshot;
             tr.actual = hit;
+            tr.diff = null;
             tr.visualVerified = true;
             tr.stateHashAfter = readbackStateHash;
           }
@@ -2651,10 +2876,106 @@ export class DraftRuntimeClient {
             ? { transitionVerified: true }
             : (VISUAL_OPERATION_TYPES.has(r.type) ? { visualVerified: true } : { refVerified: true }))),
         commitStats,
+        ...(boundTransitionStats.length ? { boundResources: boundTransitionStats } : {}),
         ...(warnings.length ? { warnings } : {}),
         committedBytes: applied.committed.bytes,
         onDiskBytes: applied.committed.onDiskBytes,
       }));
+    } finally {
+      this._activeTrace = null;
+    }
+  }
+
+  /**
+   * Configure draft-level settings (`draft config`: fps, dropFrame, ratio, colorSpace)
+   * and persist via native writeFile. Used by R6-0.3 timebase verification & R6-C restore.
+   */
+  async setProjectConfig({ fps, dropFrame, ratio, colorSpace, expectedStateHash } = {}) {
+    const session = await this._ensureWorkspaceFresh();
+    const trace = this._beginTrace('setProjectConfig', session);
+    try {
+      if (expectedStateHash !== undefined) {
+        this._assertExpectedStateHash(session, expectedStateHash, { stage: 'precheck' });
+      }
+      const args = ['draft', 'config', '--ref', session.draftRef];
+      if (fps !== undefined) args.push('--fps', String(fps));
+      if (dropFrame !== undefined) args.push('--drop-frame', String(dropFrame));
+      if (ratio !== undefined) args.push('--ratio', String(ratio));
+      if (colorSpace !== undefined) args.push('--color-space', String(colorSpace));
+      if (args.length === 4) throw fail('INVALID_OPTIONS', 'setProjectConfig requires at least one of fps, dropFrame, ratio, colorSpace');
+      trace.stage = 'run_config';
+      const cmdRes = await this.runCommand(args);
+      if (cmdRes?.ok === false || (cmdRes?.envelope?.err_code !== undefined && cmdRes.envelope.err_code !== 0)) {
+        trace.errorCode = 'DRAFT_CONFIG_FAILED';
+        throw fail('DRAFT_CONFIG_FAILED', `draft config failed: ${cmdRes?.envelope?.err_msg || cmdRes?.stderr || 'unknown'}`, { cmdRes });
+      }
+      if (cmdRes.draftSnapshot) {
+        const revision = Number.isInteger(cmdRes.revision) ? cmdRes.revision : session.revision + 1;
+        await this._writeSnapshot(cmdRes.draftSnapshot, revision, { expectedStateHash });
+        session.revision = revision;
+        session.needsRefresh = true;
+      }
+      await this.sync();
+      const blueprintMeta = this._readBlueprintMeta(session);
+      return {
+        ok: true,
+        blueprintMeta,
+        commitStats: this._snapshotCommitStats(trace),
+      };
+    } finally {
+      this._activeTrace = null;
+    }
+  }
+
+  /**
+   * Adjust an existing main-track video segment's `material_start` and/or `duration`
+   * in place via span-preserving XML mutation (R6-C.6 editability verification).
+   */
+  async trimVideoSegment({ segId, materialStartMs, durationMs, expectedStateHash } = {}) {
+    if (typeof segId !== 'string' || !segId.trim()) throw fail('INVALID_OPTIONS', 'segId is required');
+    if (materialStartMs === undefined && durationMs === undefined) throw fail('INVALID_OPTIONS', 'materialStartMs or durationMs is required');
+    const session = await this._ensureWorkspaceFresh();
+    const trace = this._beginTrace('trimVideoSegment', session);
+    try {
+      this._assertExpectedStateHash(session, expectedStateHash, { stage: 'precheck' });
+      const baseXml = this.readXml();
+      const { idMap, resourceMap, selectionIndex } = this._readWorkspaceMaps(session);
+      const blueprintMeta = this._readBlueprintMeta(session);
+      const parsed = parseBlueprintDraft({
+        xml: baseXml, idMap, resourceMap, selectionIndex, blueprintMeta,
+        draftInfoHash: this._readDraftInfoHash(session),
+        canonicalDraftInfoPath: session.draftInfoPath, canonicalSource: session.canonicalSource,
+        timelineId: session.timelineId, draftDir: session.draftDir, sessionRevision: session.revision,
+      });
+      const seg = parsed.segments.find((s) => s.type === 'video' && s.segId === segId);
+      if (!seg) throw fail('TARGET_SEGMENT_NOT_FOUND', `Video segment segId="${segId}" not found`);
+      const nextMat = materialStartMs !== undefined ? materialStartMs : (seg.materialStartMs ?? 0);
+      const nextDur = durationMs !== undefined ? durationMs : seg.durationMs;
+      const reTag = new RegExp(`(<video\\b[^>]*\\bid="${seg.xmlId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*>[\\s\\S]*?<time\\b)([^>]*?)(/?>)`);
+      const m = reTag.exec(baseXml);
+      if (!m) throw fail('DRAFT_XML_INVALID', `Cannot locate <time> inside <video id="${seg.xmlId}">`);
+      let attrs = m[2];
+      attrs = /\bmaterial_start="[^"]*"/.test(attrs)
+        ? attrs.replace(/\bmaterial_start="[^"]*"/, `material_start="${nextMat}"`)
+        : `${attrs} material_start="${nextMat}"`;
+      attrs = /\bduration="[^"]*"/.test(attrs)
+        ? attrs.replace(/\bduration="[^"]*"/, `duration="${nextDur}"`)
+        : `${attrs} duration="${nextDur}"`;
+      const updatedXml = `${baseXml.slice(0, m.index)}${m[1]}${attrs}${m[3]}${baseXml.slice(m.index + m[0].length)}`;
+      writeFileSync(join(session.workspaceDir, 'target_draft.xml'), updatedXml, 'utf8');
+      const applied = await this._applyStagedEdit({ expectedStateHash });
+      const after = this.inspect();
+      const afterSeg = after.segments.find((s) => s.type === 'video' && (s.segId === segId || (s.order === seg.order && s.container === seg.container)));
+      return {
+        ok: true,
+        oldSegId: segId,
+        newSegId: afterSeg?.segId ?? null,
+        materialStartMs: afterSeg?.materialStartMs ?? null,
+        durationMs: afterSeg?.durationMs ?? null,
+        stateHashAfter: after.state?.stateHash ?? null,
+        commitStats: this._snapshotCommitStats(trace),
+        committedBytes: applied.committed.bytes,
+      };
     } finally {
       this._activeTrace = null;
     }

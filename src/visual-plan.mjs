@@ -301,13 +301,19 @@ export function planVisualOperations(parsed, ops = [], { requireStateHash = fals
       } else {
         if (!Number.isInteger(op.startMs) || op.startMs < 0) throw fail('INVALID_OPERATIONS', 'add_effect (range) requires integer startMs >= 0');
         if (!Number.isInteger(op.durationMs) || op.durationMs <= 0) throw fail('INVALID_OPERATIONS', 'add_effect (range) requires integer durationMs > 0');
-        const applyType = op.applyType ?? 'main';
-        if (!['main', 'global'].includes(applyType)) throw fail('INVALID_OPERATIONS', 'add_effect.applyType must be "main" or "global"');
+        if (op.applyType === 'main') {
+          throw fail('UNSUPPORTED_EFFECT_SCOPE_ISOLATION', 'JianYing 12.1 rewrites standalone <multi><effect apply_type="main"> to "global" and blurs overlay badges/titles. Pass applyType:"global" explicitly if global blur is intended, or use scope:"clip" <video><effect> per host clip to keep overlays crisp.', {
+            scope: 'range', requestedApplyType: 'main', platformResourceId,
+          });
+        }
+        const applyType = op.applyType ?? 'global';
+        if (applyType !== 'global') throw fail('INVALID_OPERATIONS', 'add_effect.applyType must be "global" (or use scope:"clip" to isolate overlays)');
         addRequired('effect', platformResourceId, op.keyword || '');
         hasMutatingOp = true;
         steps.push({
           opIndex: i, type: op.type, kind: 'effect', scope, action: 'add', noop: false,
           startMs: op.startMs, durationMs: op.durationMs, applyType,
+          ...(op.applyType === undefined ? { scopeWarning: 'applyType omitted on range effect; defaulting to "global" which affects overlays' } : {}),
           platformResourceId, keyword: op.keyword || '', sliderParams: op.sliderParams || {},
         });
       }
@@ -330,6 +336,11 @@ export function planVisualOperations(parsed, ops = [], { requireStateHash = fals
       const resourceChanged = op.platformResourceId !== undefined && nextPlatformId !== inst.platformResourceId;
       if (resourceChanged || (op.sliderParams && Object.keys(op.sliderParams).length > 0)) {
         addRequired('effect', nextPlatformId, op.keyword || '');
+      }
+      if (scope === 'range' && op.applyType === 'main') {
+        throw fail('UNSUPPORTED_EFFECT_SCOPE_ISOLATION', 'JianYing 12.1 rewrites standalone <multi><effect apply_type="main"> to "global" and blurs overlay badges/titles. Pass applyType:"global" explicitly or use scope:"clip".', {
+          scope: 'range', requestedApplyType: 'main', segId: inst.segId,
+        });
       }
       const nextStartMs = op.startMs ?? inst.startMs;
       const nextDurationMs = op.durationMs ?? inst.durationMs;

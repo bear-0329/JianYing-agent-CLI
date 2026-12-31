@@ -106,6 +106,7 @@ export {
 } from './color-adjustment.mjs';
 export {
   validateSliderParamsAgainstMetadata,
+  convertSliderParamsToPanel,
   extractLocalFiltersFromNode,
   extractLocalEffectsFromNode,
   extractStandaloneVisualNodes,
