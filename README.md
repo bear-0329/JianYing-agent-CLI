@@ -12,9 +12,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18.17-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 18.17">
   <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg?style=flat-square&logo=apple&logoColor=white" alt="Platform: macOS">
-  <img src="https://img.shields.io/badge/JianYing%20Pro-12.0.0%20tested-blue.svg?style=flat-square" alt="JianYing Pro 12.0.0 tested">
+  <img src="https://img.shields.io/badge/JianYing%20Pro-12.1.0%20tested-blue.svg?style=flat-square" alt="JianYing Pro 12.1.0 tested">
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg?style=flat-square" alt="Zero dependencies">
-  <img src="https://img.shields.io/badge/tests-63%20passing-success.svg?style=flat-square" alt="63 tests passing">
+  <img src="https://img.shields.io/badge/tests-94%20passing-success.svg?style=flat-square" alt="94 tests passing">
   <img src="https://img.shields.io/badge/version-0.4.0-orange.svg?style=flat-square" alt="Version 0.4.0">
   <img src="https://img.shields.io/badge/MCP-stdio%20server-purple.svg?style=flat-square" alt="MCP stdio server">
 </p>
@@ -42,11 +42,11 @@ v0.4.0 起，默认编辑路径已从“把自然语言 prompt 提交给剪映�
 ## 核心特性
 
 - **外部 Agent 直接编辑（v0.4.0 核心）**：`DraftRuntimeClient` 独立启动剪映自带的 `videoeditor-service`（Bun + `videoeditor_addon.node`，Unix socket JSONL），完成 `player/create` → `player/load` → `edit/syncBlueprint` → `edit/runLyraCommand`（`draft edit` / `draft blueprint resource` / `draft blueprint selection`）→ `edit/applyBlueprintTarget` → `draft/writeFile`（原生加密落盘）→ 回读校验。无内置 LLM、无积分。
-- **六类结构化编辑操作**：`set_canvas`（显式画布尺寸）、`add_video`（主轨视频，支持裁剪与多段拼接）、`add_audio`（独立音频轨，支持音量/淡入淡出/关键帧）、`add_image`（multi 轨图片/透明 PNG 贴图，支持淡入淡出）、`add_text`（绝对布局文字，绕过 `-100707 static-layout`）、`update_text`（基于 `segId` 与主草稿摘要 `stateHash` 的单条普通文字定点无损修改）。支持 1–200 项按顺序执行（非空草稿 2 项及以上走单次批量提交）。
+- **十二类结构化编辑操作**：基础 6 类 `set_canvas`、`add_video`、`add_audio`、`add_image`、`add_text`、`update_text`，叠加 R2 原生字幕 6 类 `import_subtitles`、`update_subtitle`、`shift_subtitles`、`delete_subtitles`、`replace_subtitles`、`set_subtitle_style`（写入剪映真实 `<subtitle>` 节点，绝不用 `<text>` 模拟，支持单次集合导入 600+ 条、只读 `preflight`/`dryRun` 与回读 SRT 序列化）。外层 `operations` 支持 1–200 项，非空草稿批量提交走单次 `applyBlueprintTarget` + `draft/writeFile`。
 - **一步出片**：`runDirectCreateEditAndExport` / CLI `run-create-export` / MCP `jianying_run_create_edit_and_export` 串联「新建草稿 → 原生运行时直接编辑落盘 → 在剪映中打开 → 校验 `preview.durationUs > 0` → 导出 MP4 并轮询完成」。
 - **已有草稿直接编辑**：`runDirectEditTask` / `runDirectEditAndExport` / CLI `edit-task` / `run-export` / MCP `jianying_edit_task`。目标草稿必须在剪映中**未打开**（工作流先改 canonical `draft_info.json`，落盘后再打开；已打开会抛 `DRAFT_IS_OPEN_IN_EDITOR`）。
 - **真实导出底座**：`NativeBridgeClient` 继续负责建草稿、打开/切换草稿、读取 `/editor/state` 与 `preview.durationUs`、`start_export` 导出与 `export_status` 轮询；空时间线默认以 `EMPTY_TIMELINE` 拦截。
-- **零依赖 MCP stdio Server**：`jianying-mcp` 只暴露 **6 个真实草稿工具**（含只读 `jianying_inspect_draft`）；`jianying_edit_task` 与 `jianying_run_create_edit_and_export` 已改为外部直接编辑（6 类结构化 `operations`，上限 200 项），不再接受 prompt / 内置 Studio 通道。
+- **零依赖 MCP stdio Server**：`jianying-mcp` 只暴露 **6 个真实草稿工具**（含支持字幕过滤/分页的只读 `jianying_inspect_draft` 与支持 `dryRun` 的 `jianying_edit_task`）；编辑类工具支持 12 类结构化 `operations`（外层上限 200 项），不再接受 prompt / 内置 Studio 通道。
 - **兼容分层**：`NativeBridgeClient` 的旧内置 Studio 方法（`submitEditTask` / `waitForEditTask` / `runEditAndExport` / `runCreateEditAndExport`）仍保留用于兼容旧代码，但 MCP/CLI 不再调用；`BlueprintKit` 继续提供 shadow 蓝图护栏/模板作为辅助层。
 
 ## 架构
@@ -89,7 +89,8 @@ flowchart LR
 | `src/native-bridge.mjs`<br>`NativeBridgeClient` | 真实草稿创建、打开、状态/预览读取、`startExport` 导出；另保留旧内置 Studio Agent 方法用于兼容 | MCP/CLI 不调用其内置 Agent 方法 |
 | `src/blueprint-kit.mjs`<br>`BlueprintKit` | 辅助 lyra shadow 护栏、`err_code`+回读断言、选段/计划/模板构造 | 只写 shadow workspace，不能单独作为导出前落盘 |
 | `src/cli.mjs` | 薄 CLI（JSON 输出）；直接编辑主命令 + 辅助 blueprint 命令 + `export` | 不再接受 `--prompt` 调用内置 Agent |
-| `src/mcp.mjs` | 零依赖 MCP stdio Server；6 个真实草稿工具（含只读 `jianying_inspect_draft`）；编辑类工具用 6 类结构化 `operations` | 不暴露 shadow/blueprint 工具；不调用内置 Agent |
+| `src/mcp.mjs` | 零依赖 MCP stdio Server；6 个真实草稿工具（含支持过滤/分页的只读 `jianying_inspect_draft`）；编辑类工具用 12 类结构化 `operations` | 不暴露 shadow/blueprint 工具；不调用内置 Agent |
+| `src/subtitle-srt.mjs` / `src/subtitle-xml.mjs` | 严格 UTF-8 SRT 解析/序列化与原生 `<subtitle>` XML 构造、定点修改、删除、样式校验和只读预检计划 | 不以 `<text>` 模拟字幕；不写 `time.speed`；不触碰模板/关键词/局部花字字幕 |
 
 ## 直接外部编辑工作原理（POC 实测协议）
 
@@ -166,7 +167,7 @@ const task = await runDirectEditTask({ projectId, operations: [{ type: 'add_text
 | `add_image` | `path` 绝对存在文件 | `startMs`(0)、`durationMs`(3000) | 叠加到 `multi` 轨；透明标题建议整画布 PNG（如 1080×1920）；原生回读会归一化为居中铺满 |
 | `add_text` | `text` 非空字符串 | `startMs`(0)、`durationMs`(3000)、`size`(12)、`color`("#FFFFFF")、`bold`(true)、`x`(0)、`y`(0.32)、`scale`(1)、`rotation`(0) | 绝对布局文字，避开 `-100707 static-layout`；原生回读归一化为 `offset_y="16%"`（`y=0.32`），按文本断言 |
 
-限制：`operations` 为非空数组，最多 200 项（共 6 类：`set_canvas` / `add_video` / `add_audio` / `add_image` / `add_text` / `update_text`）；路径必须绝对且文件存在；未知 type/字段或非法数值抛 `INVALID_OPERATIONS`（MCP 层转为 `INVALID_ARGUMENTS`）。**素材文件请保持原地可达**（当前实现不搬迁素材到草稿目录，见限制）。
+限制：`operations` 为非空数组，外层最多 200 项（共 12 类：基础 6 类 `set_canvas` / `add_video` / `add_audio` / `add_image` / `add_text` / `update_text` + R2 原生字幕 6 类 `import_subtitles` / `update_subtitle` / `shift_subtitles` / `delete_subtitles` / `replace_subtitles` / `set_subtitle_style`）；单条 `import_subtitles`/`replace_subtitles` 内可携带任意条字幕（如 600 条一次落盘）。路径必须绝对且文件存在；未知 type/字段或非法数值抛 `INVALID_OPERATIONS`（MCP 层转为 `INVALID_ARGUMENTS`）。**素材文件请保持原地可达**（当前实现不搬迁素材到草稿目录，见限制）。
 
 ### 直接使用 `DraftRuntimeClient`
 
@@ -198,6 +199,11 @@ OPS='[{"type":"add_video","path":"/abs/main.mp4"},{"type":"add_image","path":"/a
 # 也可以用 --ops-file /abs/ops.json（避免 shell 引号问题）
 
 jianying-blueprint-kit create-draft --name "AI成片-01" [--draft-id <id>] [--discovery <path>]
+
+# 只读查询（支持字幕过滤与分页）、只读预检、回读序列化 SRT
+jianying-blueprint-kit inspect-draft (--project-id <id> | --draft-dir <abs>) [--only-subtitles] [--start-ms 0] [--end-ms 12000] [--offset 0] [--limit 50]
+jianying-blueprint-kit preflight (--project-id <id> | --draft-dir <abs>) --ops-file /abs/ops.json
+jianying-blueprint-kit export-srt (--project-id <id> | --draft-dir <abs>) [--out /abs/readback.srt]
 
 # 编辑已有草稿（必须未打开）：落盘后默认打开并返回 preview；--no-open 只落盘
 jianying-blueprint-kit edit-task --project-id <id> --operations "$OPS" \
@@ -298,24 +304,20 @@ const readback = await kit.readNative('local://my-draft');
 
 `jianying-mcp`（`src/mcp.mjs`，package `bin.jianying-mcp`）零第三方依赖，JSON-RPC 2.0，换行分隔消息；stdout 只输出合法 JSON-RPC；`JIANYING_MCP_DEBUG=1` 时调试日志写 stderr。支持 `initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`。
 
-### 工具列表（6 个真实草稿工具，支持 6 类编辑操作）
+### 工具列表（6 个真实草稿工具，支持 12 类编辑操作）
 
 | 工具 | 作用 | 必填参数 | 可选参数 |
 |---|---|---|---|
 | `jianying_create_draft` | 新建空草稿（不打开、不调内置 Agent） | `name` | `draftId`、`timeoutMs` |
-| `jianying_inspect_draft` | **只读查询**草稿画布、时长、素材引用、片段（含 `segId`/`xmlId`/文案）与主草稿内容摘要 `stateHash`；零写入、不打开/切换 UI | `projectId` | — |
+| `jianying_inspect_draft` | **只读查询**草稿画布、时长、素材引用、片段（含 `segId`/`xmlId`/文案与 `counts.subtitle`）及主草稿内容摘要 `stateHash`；零写入、不打开/切换 UI | `projectId` | `onlySubtitles`、`startMs`、`endMs`、`offset`、`limit` |
 | `jianying_get_preview_state` | 读取当前状态与 `preview.durationUs` | — | `projectId`（要求当前已打开并匹配） |
-| `jianying_edit_task` | **外部 Agent 直接编辑**已有草稿：结构化 `operations`（6 类操作，1–200 项）经原生 `videoeditor-service` 直接落盘；目标必须未打开；随后可选打开并返回 preview | `projectId`、`operations` | `openAfter`（默认 true） |
+| `jianying_edit_task` | **外部 Agent 直接编辑**已有草稿：结构化 `operations`（12 类操作，外层 1–200 项）经原生 `videoeditor-service` 直接落盘；目标必须未打开；`dryRun:true` 时只做预检零写入；落盘后可选打开并返回 preview | `projectId`、`operations` | `openAfter`（默认 true）、`dryRun`（默认 false） |
 | `jianying_export` | 对当前已打开草稿校验非空时间线后导出并轮询完成 | `projectId`、`directory` | `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs` |
 | `jianying_run_create_edit_and_export` | 新建 → 原生运行时直接编辑落盘 → 打开 → 校验 `durationUs>0` → 导出并轮询 | `name`、`operations`、`directory` | `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs` |
 
-`operations` 的 JSON Schema：`type:"array", minItems:1, maxItems:200`，`items.oneOf` 为六种对象（均 `additionalProperties:false`）：
-- `{"type":"set_canvas","width":1280,"height":720}`
-- `{"type":"add_video","path":"/abs/main.mp4","materialStartMs":0,"durationMs":2000}`（`materialStartMs`/`durationMs` 可选）
-- `{"type":"add_audio","path":"/abs/a1.wav","startMs":1000,"durationMs":1000,"volume":100}`（除 `path` 外均可选）
-- `{"type":"add_image","path":"/abs/title.png","startMs":0,"durationMs":3000,"fadeInMs":0,"fadeOutMs":0}`（`startMs`/`durationMs`/`fadeInMs`/`fadeOutMs` 可选）
-- `{"type":"add_text","text":"标题","startMs":0,"durationMs":3000,"size":12,"color":"#FFFFFF","bold":true,"x":0,"y":0.32,"scale":1,"rotation":0}`（除 `text` 外均可选）
-- `{"type":"update_text","target":{"segId":"<uuid>"},"expectedText":"旧文案","newText":"新文案","expectedStateHash":"<stateHash>"}`（`expectedText`/`expectedStateHash` 可选）
+`operations` 的 JSON Schema：`type:"array", minItems:1, maxItems:200`，`items.oneOf` 为 12 种对象（均 `additionalProperties:false`）：
+- 基础 6 类：`set_canvas`、`add_video`、`add_audio`、`add_image`、`add_text`、`update_text`
+- 原生字幕 6 类：`import_subtitles`（`srtText` 或 `cues` 集合，不限 200 条）、`update_subtitle`、`shift_subtitles`、`delete_subtitles`、`replace_subtitles`、`set_subtitle_style`
 
 > **MCP 串行调用提示**：在 stdio 会话中，如先调用 `jianying_edit_task` 修改草稿再调用 `jianying_inspect_draft` 复查结果，**请务必等待编辑请求返回响应后再发送查询请求**（JSON-RPC stdio 对同一批流水线消息并发派发，若不等待响应直接续发查询可能读到写入前的旧快照）。
 
@@ -366,8 +368,8 @@ const readback = await kit.readNative('local://my-draft');
 ## 测试
 
 ```bash
-npm test   # node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs
-# 63 项全部通过（无需启动剪映）
+npm test   # node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs
+# 94 项全部通过（无需启动剪映）
 ```
 
 - `test/blueprint-kit.test.mjs`（26 项）：`FakeExecutor` 模拟 `lyra-cli` 信封 + fake fetch 模拟原生桥 HTTP，覆盖 `BlueprintKit`、`NativeBridgeClient` 基础/旧内置 Agent 方法、`startExport`、空时间线拦截等。

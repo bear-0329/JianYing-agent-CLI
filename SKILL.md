@@ -51,7 +51,7 @@ import {
 
 ## 直接外部编辑（推荐主路径）
 
-### 结构化操作 `operations`（1–200 项，共 6 类，按顺序执行）
+### 结构化操作 `operations`（外层 1–200 项，共 12 类，按顺序执行）
 
 | type | 必填 | 可选 | 说明 |
 |---|---|---|---|
@@ -61,6 +61,12 @@ import {
 | `add_image` | `path`（绝对存在文件） | `startMs`（整数 ≥0，默认 0）、`durationMs`（整数 ≥1，默认 3000）、`fadeInMs`、`fadeOutMs` | 原生 `draft blueprint resource --import` + `draft blueprint selection` 把图片/透明 PNG 叠加到 `multi` 轨；标题建议整画布透明 PNG（标准 8-bit RGBA 与索引色 PLTE+tRNS 均已实测兼容） |
 | `add_text` | `text`（非空字符串） | `startMs` 默认 0、`durationMs` 默认 3000、`size` 默认 12、`color` 默认 `#FFFFFF`、`bold` 默认 true、`x` 默认 0、`y` 默认 0.32、`scale` 默认 1、`rotation` 默认 0 | 用绝对布局模板写入文字（`layout="absolute" x y scale rotation max_width=-1 max_height=-1`，不触发 `-100707 static-layout`）；原生回读归一化为 `align-self/justify-self=center; offset_y="16%"`（`y=0.32` → 16%） |
 | `update_text` | `target`（`{segId?,xmlId?,text?}`）、`newText` | `expectedText`、`expectedStateHash`（主草稿文件 SHA-256，不接受 `manifest`） | 定点修改单条已有普通单 `sub` `<text>` 文案；对省略了尺寸上限的语义 `<transform>` 自动显式保留 `max_width="-1" max_height="-1"`，防止原生编译器补入默认 80%/20% 上限导致文字缩小 |
+| `import_subtitles` | `srtText` 或 `cues`（二选一） | `style`、`onDuplicate`（`reject`\|`skip`）、`allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 集合式批量导入真实原生 `<subtitle>`（绝不用 `<text>` 模拟，不写 `time.speed`）；不受外层 200 项限制，支持 600+ 条单次 apply/write 落盘，自动回读映射 `sourceIndex -> segId` 与 `maxTimeDeltaMs` |
+| `update_subtitle` | `target`（`{segId?,xmlId?}`）+ 至少一个修改项 | `text`、`startMs`、`endMs`、`style`、`expectedText`、`expectedStartMs`、`expectedEndMs`、`allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 原地 span 级修改单条原生 `<subtitle>`；严格拒绝 `<text>`/`<lyrics>`/模板/关键词/局部花字字幕，并自动保留未约束 `<transform>` 的 `max_width="-1" max_height="-1"` |
+| `shift_subtitles` | `segIds`（非空唯一数组）、`offsetMs`（非 0 整数） | `allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 批量按 `segId` 平移多条原生字幕时间 |
+| `delete_subtitles` | `segIds`（非空唯一数组） | `expectedStateHash` | 批量按 `segId` 删除原生字幕，不影响主视频/音频/普通文字 |
+| `replace_subtitles` | `segIds`（非空唯一数组）+ `srtText` 或 `cues` | `style`、`allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 局部集合式替换指定原生字幕，允许条数变化 |
+| `set_subtitle_style` | `segIds`（非空唯一数组）、`style`（非空样式对象） | `expectedStateHash` | 批量对原生字幕应用字号/颜色/粗斜下划线/透明度/对齐/描边/阴影/背景/位置/换行样式补丁 |
 
 路径必须绝对且文件存在；未知字段/未知 type/越界数值抛 `INVALID_OPERATIONS`。媒体文件请保持原地可达（当前 POC/实现不搬迁素材到草稿目录；见「已知实测坑」）。
 
@@ -187,12 +193,12 @@ jianying-blueprint-kit status --ref local://my-draft
 - 入口：`src/mcp.mjs`（package `bin.jianying-mcp`、`exports["./mcp"]`），零第三方依赖；`stdin` 一行一条 JSON-RPC 2.0，`stdout` 只输出合法 JSON-RPC 消息，调试日志仅在 `JIANYING_MCP_DEBUG=1` 时写 `stderr`。
 - 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`；只暴露 **6 个真实草稿工具**（**不暴露** BlueprintKit / shadow 工具）：
   1. `jianying_create_draft`（必填 `name`；可选 `draftId`、`timeoutMs`）——新建空草稿，不打开、不调用内置 Agent
-  2. `jianying_inspect_draft`（必填 `projectId`）——**只读查询**草稿画布、时长、素材、片段（含 `segId`/`xmlId`/文案）与主草稿内容摘要 `stateHash`；零写入、不切换 UI
+  2. `jianying_inspect_draft`（必填 `projectId`；可选 `onlySubtitles`、`startMs`、`endMs`、`offset`、`limit`）——**只读查询**草稿画布、时长、素材、片段（含 `segId`/`xmlId`/文案与 `counts.subtitle`）及主草稿内容摘要 `stateHash`；零写入、不切换 UI
   3. `jianying_get_preview_state`（可选 `projectId`；返回 `preview.durationUs`）
-  4. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true）——**外部 Agent 直接编辑**：目标草稿必须未打开；6 类结构化操作（`set_canvas`/`add_video`/`add_audio`/`add_image`/`add_text`/`update_text`，1–200 项）由原生 `videoeditor-service` 落盘，随后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
+  4. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true、`dryRun` 默认 false）——**外部 Agent 直接编辑**：目标草稿必须未打开；**12 类结构化操作**（基础 6 类 + R2 原生字幕 6 类，外层 1–200 项）由原生 `videoeditor-service` 落盘，`dryRun:true` 时只做只读预检零写入；落盘后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
   5. `jianying_export`（必填 `projectId`、`directory` 绝对路径；可选 `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs`）——先校验非空时间线，再导出并轮询
   6. `jianying_run_create_edit_and_export`（必填 `name`、`operations`、`directory`；可选 `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs`）——新建草稿 → 原生运行时直接编辑落盘 → 打开 → 校验 `preview.durationUs>0` → 导出 MP4 并轮询完成；返回 `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`
-- `operations` schema：`array`（1–200 项），每项为 `oneOf` 共 6 类：`set_canvas` / `add_video` / `add_audio` / `add_image` / `add_text` / `update_text`；所有 `additionalProperties:false`。
+- `operations` schema：`array`（外层 1–200 项），每项为 `oneOf` 共 **12 类**：`set_canvas` / `add_video` / `add_audio` / `add_image` / `add_text` / `update_text` / `import_subtitles` / `update_subtitle` / `shift_subtitles` / `delete_subtitles` / `replace_subtitles` / `set_subtitle_style`；所有 `additionalProperties:false`。
 - **串行复查要求**：在同一 MCP stdio 会话中先调用 `jianying_edit_task` 后调用 `jianying_inspect_draft` 复查时，必须等待编辑请求返回响应后再发送查询请求，避免并发流水线读到落盘前的旧状态。
 - 成功返回 `content[0].text` 为 `{"ok":true,...}` JSON；参数校验失败或 `BlueprintKitError` 返回 `{"isError":true,"content":[{"type":"text","text":"{\"ok\":false,\"code\":\"...\",\"message\":\"...\"}"}]}`，MCP 进程不崩溃；参数校验错误码 `INVALID_ARGUMENTS`，运行时业务错误保留原码（如 `DRAFT_IS_OPEN_IN_EDITOR`、`EMPTY_TIMELINE`、`DRAFT_COMMAND_FAILED`）。
 - 接入 Cursor / Claude Desktop：`npm install -g .` 后把 `which jianying-mcp` 绝对路径填入 `mcpServers.<name>.command`，`args: []`；或 `command:"/abs/node", args:["/abs/repo/src/mcp.mjs"]`；建议显式 `env.JIANYING_NATIVE_BRIDGE_DISCOVERY`。示例见 `README.md`。
@@ -200,7 +206,7 @@ jianying-blueprint-kit status --ref local://my-draft
 ## 实测验收与测试
 
 ```bash
-npm test   # node --test test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs → 63 项全通过
+npm test   # node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs → 94 项全通过
 ```
 
 - 单元测试用 fake Unix socket gateway、fake runtime、fake bridge 与 fake fetch，无需剪映运行。
