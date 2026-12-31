@@ -2298,8 +2298,8 @@ export class DraftRuntimeClient {
               ...(assetRef !== undefined ? { assetRef } : {}),
               ...(vp.kind === 'filter' && vp.intensity !== undefined ? { intensity: vp.intensity } : {}),
               ...(vp.kind === 'effect' && vp.applyType !== undefined ? { applyType: vp.applyType } : {}),
-              ...(vp.scope === 'range' && vp.startMs !== undefined ? { startMs: vp.startMs } : {}),
-              ...(vp.scope === 'range' && vp.durationMs !== undefined ? { durationMs: vp.durationMs } : {}),
+              ...(vp.startMs !== undefined ? { startMs: vp.startMs } : {}),
+              ...(vp.durationMs !== undefined ? { durationMs: vp.durationMs } : {}),
               ...(vp.kind === 'effect' && vp.sliderParams && Object.keys(vp.sliderParams).length > 0 ? { sliderParams: vp.sliderParams } : {}),
             });
             expectedVisuals.push({

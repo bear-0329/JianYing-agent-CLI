@@ -221,3 +221,43 @@ test('R5 runtime: mixed batch (adjust + filter + blur effect + update_text) uses
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('R5-C: parses real JianYing engine-unit comment & clip-local effect <time> / id', () => {
+  const realUiXml = `<!-- lyra:effect-slider-values=engine;requires-resource-metadata -->
+<draft height="720" width="1280">
+  <main>
+    <video id="v1" ref="video1">
+      <time duration="6000" material_start="0" speed="1"></time>
+      <effect id="3B1C49BD-2815-44C1-BEAA-3D6B80F123A8" ref="effect1">
+        <time duration="4000" start="0"></time>
+        <slider_params effects_adjust_blur="0.5"></slider_params>
+      </effect>
+    </video>
+  </main>
+</draft>`;
+  const parsed = parseBlueprintDraft({
+    xml: realUiXml,
+    idMap: [{ seg_id: 'V1', xml_id: 'v1' }],
+    resourceMap: [
+      { asset_id: 'video1', type: 'video', path: '/calib.mp4' },
+      { asset_id: 'effect1', type: 'effect', resource_id: BLUR_EFFECT_ID, lyra_resource: `vimo://${BLUR_EFFECT_ID}`, title: '模糊' },
+    ],
+    draftInfoHash: 'h-ui',
+  });
+  assert.equal(parsed.effects.length, 1);
+  const ef = parsed.effects[0];
+  assert.equal(ef.scope, 'clip');
+  assert.equal(ef.segId, '3B1C49BD-2815-44C1-BEAA-3D6B80F123A8');
+  assert.equal(ef.startMs, 0);
+  assert.equal(ef.durationMs, 4000);
+  assert.equal(ef.endMs, 4000);
+  assert.equal(ef.sliderValueUnit, 'engine');
+  assert.deepEqual(ef.sliderParams, { effects_adjust_blur: 0.5 });
+  assert.deepEqual(ef.rawSliderParams, { effects_adjust_blur: 0.5 });
+
+  // Clip-local add with optional startMs/durationMs emits <time ... /> + <slider_params ... />
+  const added = applyVisualEffectXmlMutations(RICH_XML, [
+    { kind: 'effect', scope: 'clip', action: 'add', hostXmlId: 'v2', assetRef: 'effect1', startMs: 0, durationMs: 4000, sliderParams: { effects_adjust_blur: 50 } },
+  ]);
+  assert.match(added.xml, /<effect ref="effect1"><time start="0" duration="4000" \/><slider_params effects_adjust_blur="50" \/><\/effect>/);
+});

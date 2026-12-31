@@ -160,6 +160,7 @@ export function parseBlueprintDraft({
   sessionRevision = null,
 } = {}) {
   const doc = parseXmlElementTree(xml);
+  const sliderValueUnit = /<!--\s*lyra:effect-slider-values=engine\b/i.test(xml) ? 'engine' : 'panel';
   const draftEl = doc.children.find((c) => c.tag === 'draft');
   if (!draftEl) throw fail('DRAFT_XML_INVALID', 'Missing <draft> root element in blueprint XML');
 
@@ -223,10 +224,10 @@ export function parseBlueprintDraft({
         ? extractAdjustFromNode(node, { readOnlyHost: false })
         : null;
       const localFilters = (tag === 'video' || tag === 'image')
-        ? extractLocalFiltersFromNode(node, { resourceByRef, hostSegId: segId, hostXmlId: xmlId })
+        ? extractLocalFiltersFromNode(node, { resourceByRef, hostSegId: segId, hostXmlId: xmlId, sliderValueUnit })
         : [];
       const localEffects = (tag === 'video' || tag === 'image')
-        ? extractLocalEffectsFromNode(node, { resourceByRef, hostSegId: segId, hostXmlId: xmlId })
+        ? extractLocalEffectsFromNode(node, { resourceByRef, hostSegId: segId, hostXmlId: xmlId, sliderValueUnit })
         : [];
 
       const directStartMs = parseFiniteNum(timeEl?.attrs.start);
@@ -436,7 +437,7 @@ export function parseBlueprintDraft({
   }
 
   const { cutpoints, transitions } = buildCutpointsAndTransitions(segments);
-  const standaloneVisual = extractStandaloneVisualNodes(draftEl, { resourceByRef, idByXmlId });
+  const standaloneVisual = extractStandaloneVisualNodes(draftEl, { resourceByRef, idByXmlId, sliderValueUnit });
   const localFilterList = segments.flatMap((s) => s.localFilters || []);
   const localEffectList = segments.flatMap((s) => s.localEffects || []);
   const filters = [...localFilterList, ...standaloneVisual.filters];
@@ -591,6 +592,7 @@ export function updatePlainTextInXml(xml, { targetXmlId, expectedText, newText, 
   if (typeof newText !== 'string' || !newText.length) throw fail('INVALID_OPERATIONS', 'newText must be a non-empty string');
 
   const doc = parseXmlElementTree(xml);
+  const sliderValueUnit = /<!--\s*lyra:effect-slider-values=engine\b/i.test(xml) ? 'engine' : 'panel';
   const draftEl = doc.children.find((c) => c.tag === 'draft');
   if (!draftEl) throw fail('DRAFT_XML_INVALID', 'Missing <draft> root element');
 

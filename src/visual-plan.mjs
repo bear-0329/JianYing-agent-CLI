@@ -285,12 +285,18 @@ export function planVisualOperations(parsed, ops = [], { requireStateHash = fals
       const platformResourceId = validatePlatformResourceId(op.platformResourceId, `operations[${i}].platformResourceId`);
       if (scope === 'clip') {
         const host = findUniqueHost(segments, op.hostSegId, 'hostSegId');
+        const hasTime = op.startMs !== undefined || op.durationMs !== undefined;
+        if (hasTime) {
+          if (!Number.isInteger(op.startMs) || op.startMs < 0) throw fail('INVALID_OPERATIONS', 'add_effect (clip) startMs must be an integer >= 0 when provided');
+          if (!Number.isInteger(op.durationMs) || op.durationMs <= 0) throw fail('INVALID_OPERATIONS', 'add_effect (clip) durationMs must be an integer > 0 when provided');
+        }
         addRequired('effect', platformResourceId, op.keyword || '');
         hasMutatingOp = true;
         steps.push({
           opIndex: i, type: op.type, kind: 'effect', scope, action: 'add', noop: false,
           hostSegId: host.segId, hostXmlId: host.xmlId, platformResourceId, keyword: op.keyword || '',
           sliderParams: op.sliderParams || {},
+          ...(hasTime ? { startMs: op.startMs, durationMs: op.durationMs } : {}),
         });
       } else {
         if (!Number.isInteger(op.startMs) || op.startMs < 0) throw fail('INVALID_OPERATIONS', 'add_effect (range) requires integer startMs >= 0');

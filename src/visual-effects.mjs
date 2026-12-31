@@ -94,15 +94,21 @@ export function validateSliderParamsAgainstMetadata(sliderParams, declaredSlider
 }
 
 /** Extract clip-local <filter> children from a <video>/<image> node. */
-export function extractLocalFiltersFromNode(node, { resourceByRef = new Map(), hostSegId = null, hostXmlId = null } = {}) {
+export function extractLocalFiltersFromNode(node, { resourceByRef = new Map(), hostSegId = null, hostXmlId = null, sliderValueUnit = 'panel' } = {}) {
   return (node.children || [])
     .filter((c) => c.tag === 'filter')
     .map((f, instanceIndex) => {
       const assetRef = f.attrs.ref ?? null;
       const ri = resolveResourceInfo(assetRef, resourceByRef);
       const hasKeyframes = (f.children || []).some((c) => c.tag === 'keyframes');
+      const timeEl = (f.children || []).find((c) => c.tag === 'time') || null;
+      const startMs = parseFiniteNum(timeEl?.attrs.start);
+      const durationMs = parseFiniteNum(timeEl?.attrs.duration);
+      const endMs = startMs !== null && durationMs !== null ? startMs + durationMs : null;
+      const rawSliderParams = extractSliderParams(f);
       return {
         scope: 'clip',
+        ...(f.attrs.id ? { segId: f.attrs.id } : {}),
         hostSegId,
         hostXmlId,
         instanceIndex,
@@ -111,8 +117,13 @@ export function extractLocalFiltersFromNode(node, { resourceByRef = new Map(), h
         lyraResource: ri.lyraResource,
         title: ri.title,
         resourceType: ri.resourceType ?? 'filter',
+        ...(startMs !== null ? { startMs } : {}),
+        ...(durationMs !== null ? { durationMs } : {}),
+        ...(endMs !== null ? { endMs } : {}),
         intensity: parseFiniteNum(f.attrs.intensity),
-        sliderParams: extractSliderParams(f),
+        sliderParams: rawSliderParams,
+        rawSliderParams,
+        sliderValueUnit,
         hasKeyframes,
         editable: !hasKeyframes,
         ...(hasKeyframes ? { editRejectionReason: '<filter> contains <keyframes>' } : {}),
@@ -121,15 +132,21 @@ export function extractLocalFiltersFromNode(node, { resourceByRef = new Map(), h
 }
 
 /** Extract clip-local <effect> children from a <video>/<image> node. */
-export function extractLocalEffectsFromNode(node, { resourceByRef = new Map(), hostSegId = null, hostXmlId = null } = {}) {
+export function extractLocalEffectsFromNode(node, { resourceByRef = new Map(), hostSegId = null, hostXmlId = null, sliderValueUnit = 'panel' } = {}) {
   return (node.children || [])
     .filter((c) => c.tag === 'effect')
     .map((e, instanceIndex) => {
       const assetRef = e.attrs.ref ?? null;
       const ri = resolveResourceInfo(assetRef, resourceByRef);
       const hasKeyframes = (e.children || []).some((c) => c.tag === 'keyframes');
+      const timeEl = (e.children || []).find((c) => c.tag === 'time') || null;
+      const startMs = parseFiniteNum(timeEl?.attrs.start);
+      const durationMs = parseFiniteNum(timeEl?.attrs.duration);
+      const endMs = startMs !== null && durationMs !== null ? startMs + durationMs : null;
+      const rawSliderParams = extractSliderParams(e);
       return {
         scope: 'clip',
+        ...(e.attrs.id ? { segId: e.attrs.id } : {}),
         hostSegId,
         hostXmlId,
         instanceIndex,
@@ -138,7 +155,12 @@ export function extractLocalEffectsFromNode(node, { resourceByRef = new Map(), h
         lyraResource: ri.lyraResource,
         title: ri.title,
         resourceType: ri.resourceType ?? 'effect',
-        sliderParams: extractSliderParams(e),
+        ...(startMs !== null ? { startMs } : {}),
+        ...(durationMs !== null ? { durationMs } : {}),
+        ...(endMs !== null ? { endMs } : {}),
+        sliderParams: rawSliderParams,
+        rawSliderParams,
+        sliderValueUnit,
         hasKeyframes,
         editable: !hasKeyframes,
         ...(hasKeyframes ? { editRejectionReason: '<effect> contains <keyframes>' } : {}),
@@ -147,7 +169,7 @@ export function extractLocalEffectsFromNode(node, { resourceByRef = new Map(), h
 }
 
 /** Extract standalone <filter>, <effect>, and read-only <adjustment> from <multi>. */
-export function extractStandaloneVisualNodes(draftEl, { resourceByRef = new Map(), idByXmlId = new Map() } = {}) {
+export function extractStandaloneVisualNodes(draftEl, { resourceByRef = new Map(), idByXmlId = new Map(), sliderValueUnit = 'panel' } = {}) {
   const filters = [];
   const effects = [];
   const adjustments = [];
@@ -185,6 +207,7 @@ export function extractStandaloneVisualNodes(draftEl, { resourceByRef = new Map(
     } else if (node.tag === 'effect') {
       const assetRef = node.attrs.ref ?? null;
       const ri = resolveResourceInfo(assetRef, resourceByRef);
+      const rawSliderParams = extractSliderParams(node);
       effects.push({
         scope: 'range',
         segId,
@@ -200,7 +223,9 @@ export function extractStandaloneVisualNodes(draftEl, { resourceByRef = new Map(
         lyraResource: ri.lyraResource,
         title: ri.title,
         resourceType: ri.resourceType ?? 'effect',
-        sliderParams: extractSliderParams(node),
+        sliderParams: rawSliderParams,
+        rawSliderParams,
+        sliderValueUnit,
         editable: true,
       });
     } else if (node.tag === 'adjustment') {
@@ -277,9 +302,13 @@ export function applyVisualEffectXmlMutations(xml, mutations) {
       if (mut.action === 'add') {
         if (host.selfClosing) throw fail('VISUAL_XML_INVALID', `Cannot insert <${tag}> into self-closing <${host.tag}>`);
         const spXml = buildSliderParamsXml(mut.sliderParams);
+        const timeXml = (mut.startMs !== undefined && mut.durationMs !== undefined)
+          ? `<time start="${escapeXmlAttrValue(formatNum(mut.startMs))}" duration="${escapeXmlAttrValue(formatNum(mut.durationMs))}" />`
+          : '';
         const intAttr = tag === 'filter' && mut.intensity !== undefined ? ` intensity="${escapeXmlAttrValue(formatNum(mut.intensity))}"` : '';
-        const frag = spXml
-          ? `<${tag} ref="${escapeXmlAttrValue(mut.assetRef)}"${intAttr}>${spXml}</${tag}>`
+        const inner = `${timeXml}${spXml}`;
+        const frag = inner
+          ? `<${tag} ref="${escapeXmlAttrValue(mut.assetRef)}"${intAttr}>${inner}</${tag}>`
           : `<${tag} ref="${escapeXmlAttrValue(mut.assetRef)}"${intAttr} />`;
         const closeStart = xml.lastIndexOf(`</${host.tag}`, host.end);
         const beforeClose = xml.slice(host.innerStart, closeStart);
