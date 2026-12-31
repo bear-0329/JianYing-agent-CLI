@@ -70,11 +70,15 @@ export {
 export {
   NATIVE_RESOURCE_TYPES,
   redactSignedUrl,
+  extractPlatformIdFromLyraResource,
+  validatePlatformResourceId,
   sanitizeCatalogMetadata,
+  sanitizeNativeErrorDetails,
   classifyTitleMatch,
   sanitizeNativeResourceItem,
   validateNativeSearchArgs,
   parseNativeSearchResult,
+  verifyExactBoundResource,
 } from './native-catalog.mjs';
 export {
   inspectDraft,

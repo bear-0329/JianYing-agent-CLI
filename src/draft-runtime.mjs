@@ -45,8 +45,10 @@ import {
 import {
   NATIVE_RESOURCE_TYPES,
   validateNativeSearchArgs,
+  validatePlatformResourceId,
   parseNativeSearchResult,
-  sanitizeNativeResourceItem,
+  sanitizeNativeErrorDetails,
+  verifyExactBoundResource,
 } from './native-catalog.mjs';
 
 function fail(code, message, extra = {}) {
@@ -1212,6 +1214,14 @@ export class DraftRuntimeClient {
 
     try {
       const raw = await this.runCommand(args);
+      if (!raw?.ok || raw?.envelope?.err_code !== 0) {
+        const details = sanitizeNativeErrorDetails(raw);
+        throw fail('NATIVE_RESOURCE_SEARCH_FAILED', `Native resource search failed for ${validated.type}:"${validated.keyword}" (err_code=${details.errCode}): ${details.errMsg || 'native command failed'}`, {
+          type: validated.type,
+          keyword: validated.keyword,
+          details,
+        });
+      }
       let fileResult = null;
       if (existsSync(outFile)) {
         try { fileResult = JSON.parse(readFileSync(outFile, 'utf8')); } catch { fileResult = null; }
@@ -1236,13 +1246,12 @@ export class DraftRuntimeClient {
   }
 
   /**
-   * R3-D Exact cross-workspace native resource binding via `--import <resourceId> --type <type>`.
-   * Never substitutes candidates; returns sanitized binding with explicit workspaceAssetRef.
+   * R3-D / R4-A0 Exact cross-workspace native resource binding via `--import <resourceId> --type <type>`.
+   * Never substitutes candidates (no `|| assets[0]` fallback), checks protocol `ok`/`err_code`,
+   * and cross-verifies the bound entry against target workspace `resource_map.json`.
    */
-  async bindNativeResource({ resourceId, type, workspaceDir = null } = {}) {
-    if (typeof resourceId !== 'string' || !resourceId.trim()) {
-      throw fail('INVALID_OPTIONS', '"resourceId" must be a non-empty platform resource_id');
-    }
+  async bindNativeResource({ resourceId, type, workspaceDir = null, keyword = '' } = {}) {
+    const cleanId = validatePlatformResourceId(resourceId, 'resourceId');
     if (typeof type !== 'string' || !NATIVE_RESOURCE_TYPES.includes(type)) {
       throw fail('INVALID_OPTIONS', `type must be one of ${NATIVE_RESOURCE_TYPES.join(', ')}`);
     }
@@ -1251,23 +1260,28 @@ export class DraftRuntimeClient {
     const raw = await this.runCommand([
       'draft', 'blueprint', 'resource',
       '--workspace', targetWs,
-      '--import', resourceId.trim(),
+      '--import', cleanId,
       '--type', type,
     ]);
-    const r = raw?.envelope?.result ?? {};
-    const assets = Array.isArray(r.resolved_assets) && r.resolved_assets.length
-      ? r.resolved_assets
-      : (Array.isArray(r.assets) ? r.assets : []);
-    const matched = assets.find((a) => String(a.resource_id) === resourceId.trim() || a.lyra_resource === `vimo://${resourceId.trim()}`) || assets[0] || null;
-    if (!matched) {
-      throw fail('NATIVE_RESOURCE_BIND_FAILED', `Exact bind for ${type}:${resourceId} returned no bound asset`, { resourceId, type, result: r });
+    let resourceMap = null;
+    const mapPath = join(targetWs, 'resource_map.json');
+    if (existsSync(mapPath)) {
+      try { resourceMap = JSON.parse(readFileSync(mapPath, 'utf8')); } catch { resourceMap = null; }
     }
+    const bound = verifyExactBoundResource({
+      rawResult: raw,
+      expectedType: type,
+      expectedResourceId: cleanId,
+      resourceMap,
+      keyword,
+    });
+    const r = raw?.envelope?.result ?? {};
     return {
       workspaceDir: targetWs,
       searchStrategy: r.search_strategy ?? null,
       persistedToWorkspace: Boolean(r.persisted),
       draftChanged: Boolean(raw?.draftChanged),
-      bound: sanitizeNativeResourceItem(matched, { workspaceBound: true }),
+      bound,
       commitStats: {
         applyAttempts: 0, applySucceeded: 0, writeAttempts: 0, writeSucceeded: 0,
         mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: false,
