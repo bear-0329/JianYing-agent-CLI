@@ -51,7 +51,7 @@ import {
 
 ## 直接外部编辑（推荐主路径）
 
-### 结构化操作 `operations`（外层 1–200 项，共 12 类，按顺序执行）
+### 结构化操作 `operations`（外层 1–200 项，共 15 类，按顺序执行）
 
 | type | 必填 | 可选 | 说明 |
 |---|---|---|---|
@@ -67,6 +67,9 @@ import {
 | `delete_subtitles` | `segIds`（非空唯一数组） | `expectedStateHash` | 批量按 `segId` 删除原生字幕，不影响主视频/音频/普通文字 |
 | `replace_subtitles` | `segIds`（非空唯一数组）+ `srtText` 或 `cues` | `style`、`allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 局部集合式替换指定原生字幕，允许条数变化 |
 | `set_subtitle_style` | `segIds`（非空唯一数组）、`style`（非空样式对象） | `expectedStateHash` | 批量对原生字幕应用字号/颜色/粗斜下划线/透明度/对齐/描边/阴影/背景/位置/换行样式补丁 |
+| `add_transition` | `leftSegId`、`rightSegId`、`platformResourceId`（字符串）、`durationMs`（正整数） | `resourceType`（`"transition"`）、`keyword`、`expectedStateHash` | 在主轨相邻 `<video>` 切点添加真实原生 `<transition>`（批次内按平台 ID 去重绑定，不增加主轨总时长） |
+| `update_transition` | `leftSegId`、`rightSegId` + 至少一个修改项 | `durationMs`、`platformResourceId`、`resourceType`、`keyword`、`expectedDurationMs`、`expectedPlatformResourceId`、`expectedStateHash` | 修改已有原生转场的时长和/或资源 |
+| `remove_transition` | `leftSegId`、`rightSegId` | `expectedDurationMs`、`expectedPlatformResourceId`、`expectedStateHash` | 移除切点原生转场，恢复硬切 |
 
 路径必须绝对且文件存在；未知字段/未知 type/越界数值抛 `INVALID_OPERATIONS`。媒体文件请保持原地可达（当前 POC/实现不搬迁素材到草稿目录；见「已知实测坑」）。
 

@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg?style=flat-square&logo=apple&logoColor=white" alt="Platform: macOS">
   <img src="https://img.shields.io/badge/JianYing%20Pro-12.1.0%20tested-blue.svg?style=flat-square" alt="JianYing Pro 12.1.0 tested">
   <img src="https://img.shields.io/badge/dependencies-0-brightgreen.svg?style=flat-square" alt="Zero dependencies">
-  <img src="https://img.shields.io/badge/tests-103%20passing-success.svg?style=flat-square" alt="103 tests passing">
+  <img src="https://img.shields.io/badge/tests-115%20passing-success.svg?style=flat-square" alt="115 tests passing">
   <img src="https://img.shields.io/badge/version-0.4.0-orange.svg?style=flat-square" alt="Version 0.4.0">
   <img src="https://img.shields.io/badge/MCP-stdio%20server-purple.svg?style=flat-square" alt="MCP stdio server">
 </p>
@@ -42,12 +42,12 @@ v0.4.0 起，默认编辑路径已从“把自然语言 prompt 提交给剪映�
 ## 核心特性
 
 - **外部 Agent 直接编辑（v0.4.0 核心）**：`DraftRuntimeClient` 独立启动剪映自带的 `videoeditor-service`（Bun + `videoeditor_addon.node`，Unix socket JSONL），完成 `player/create` → `player/load` → `edit/syncBlueprint` → `edit/runLyraCommand`（`draft edit` / `draft blueprint resource` / `draft blueprint selection`）→ `edit/applyBlueprintTarget` → `draft/writeFile`（原生加密落盘）→ 回读校验。无内置 LLM、无积分。
-- **十二类结构化编辑操作**：基础 6 类 `set_canvas`、`add_video`、`add_audio`、`add_image`、`add_text`、`update_text`，叠加 R2 原生字幕 6 类 `import_subtitles`、`update_subtitle`、`shift_subtitles`、`delete_subtitles`、`replace_subtitles`、`set_subtitle_style`（写入剪映真实 `<subtitle>` 节点，绝不用 `<text>` 模拟，支持单次集合导入 600+ 条、只读 `preflight`/`dryRun` 与回读 SRT 序列化）。外层 `operations` 支持 1–200 项，非空草稿批量提交走单次 `applyBlueprintTarget` + `draft/writeFile`。
+- **十五类结构化编辑操作**：基础 6 类 `set_canvas`、`add_video`、`add_audio`、`add_image`、`add_text`、`update_text`，R2 原生字幕 6 类 `import_subtitles`、`update_subtitle`、`shift_subtitles`、`delete_subtitles`、`replace_subtitles`、`set_subtitle_style`（真实 `<subtitle>` 节点，支持单次集合导入 600+ 条、只读 `preflight`/`dryRun` 与回读 SRT 序列化），以及 R4 原生转场 3 类 `add_transition`、`update_transition`、`remove_transition`（真实 `<transition>` 子节点，批次去重绑定、相邻/时长/挤压校验，不增加主轨总时长）。外层 `operations` 支持 1–200 项，非空草稿批量提交走单次 `applyBlueprintTarget` + `draft/writeFile`。
 - **一步出片**：`runDirectCreateEditAndExport` / CLI `run-create-export` / MCP `jianying_run_create_edit_and_export` 串联「新建草稿 → 原生运行时直接编辑落盘 → 在剪映中打开 → 校验 `preview.durationUs > 0` → 导出 MP4 并轮询完成」。
 - **已有草稿直接编辑**：`runDirectEditTask` / `runDirectEditAndExport` / CLI `edit-task` / `run-export` / MCP `jianying_edit_task`。目标草稿必须在剪映中**未打开**（工作流先改 canonical `draft_info.json`，落盘后再打开；已打开会抛 `DRAFT_IS_OPEN_IN_EDITOR`）。
 - **真实导出底座**：`NativeBridgeClient` 继续负责建草稿、打开/切换草稿、读取 `/editor/state` 与 `preview.durationUs`、`start_export` 导出与 `export_status` 轮询；空时间线默认以 `EMPTY_TIMELINE` 拦截。
-- **零依赖 MCP stdio Server**：`jianying-mcp` 暴露 **11 个真实草稿工具**（原有 6 个草稿/字幕/导出工具 + R3 5 个素材查询/审计/改绑计划/改绑执行/原生资源库检索工具）；编辑类工具支持 12 类结构化 `operations`（外层上限 200 项），不再接受 prompt / 内置 Studio 通道。
-- **R3 素材管理与原生资源查询**：三层只读素材清单 `listMaterials`（本地文件/工程资源/片段使用与源区间并集）、`quick`/`deep` 健康检查与内容去重 `auditMaterials`、只读候选定位与改绑计划 `planRelink`、显式 SHA-256 校验的原生改绑 `relinkMaterial`（保留裁切/倍速/音量/文字/字幕），以及无状态脱敏原生资源库检索 `searchNativeResources` 与跨工作区精确绑定 `bindNativeResource`（转场/滤镜/特效/字体等）。
+- **零依赖 MCP stdio Server**：`jianying-mcp` 暴露 **11 个真实草稿工具**（原有 6 个草稿/字幕/导出工具 + R3 5 个素材查询/审计/改绑计划/改绑执行/原生资源库检索工具）；编辑类工具支持 15 类结构化 `operations`（外层上限 200 项），不再接受 prompt / 内置 Studio 通道。
+- **R3/R4-A0 素材管理与原生资源查询**：三层只读素材清单 `listMaterials`、健康检查与内容去重 `auditMaterials`、只读改绑计划 `planRelink`、显式 SHA-256 校验改绑 `relinkMaterial`，以及无状态脱敏原生资源库检索 `searchNativeResources`（校验 `ok`/`err_code`，`availabilityStatus` 恒为 `'unknown'`）与严格精确绑定 `bindNativeResource`（无 `|| assets[0]` 兜底，交叉核对 `resource_map.json`）。
 - **兼容分层**：`NativeBridgeClient` 的旧内置 Studio 方法（`submitEditTask` / `waitForEditTask` / `runEditAndExport` / `runCreateEditAndExport`）仍保留用于兼容旧代码，但 MCP/CLI 不再调用；`BlueprintKit` 继续提供 shadow 蓝图护栏/模板作为辅助层。
 
 ## 架构
@@ -92,7 +92,8 @@ flowchart LR
 | `src/cli.mjs` | 薄 CLI（JSON 输出）；直接编辑主命令 + 辅助 blueprint 命令 + `export` | 不再接受 `--prompt` 调用内置 Agent |
 | `src/mcp.mjs` | 零依赖 MCP stdio Server；6 个真实草稿工具（含支持过滤/分页的只读 `jianying_inspect_draft`）；编辑类工具用 12 类结构化 `operations` | 不暴露 shadow/blueprint 工具；不调用内置 Agent |
 | `src/subtitle-srt.mjs` / `src/subtitle-xml.mjs` | 严格 UTF-8 SRT 解析/序列化与原生 `<subtitle>` XML 构造、定点修改、删除、样式校验和只读预检计划 | 不以 `<text>` 模拟字幕；不写 `time.speed`；不触碰模板/关键词/局部花字字幕 |
-| `src/material-inventory.mjs` / `src/material-audit.mjs` / `src/native-catalog.mjs` | R3 三层素材关系解析、健康探测/内容去重、只读改绑计划、span 级 `ref` 改绑与脱敏原生资源检索 | 不删除/移动用户文件；默认不扫盘/不算大文件摘要；不输出签名 URL |
+| `src/material-inventory.mjs` / `src/material-audit.mjs` / `src/native-catalog.mjs` | R3/R4-A0 三层素材关系解析、健康探测/内容去重、只读改绑计划、span 级 `ref` 改绑、严格精确资源绑定校验与脱敏原生资源检索 | 不删除/移动用户文件；不输出签名 URL；绝无 `assets[0]` 兜底；不凭 ID 宣称 `available` |
+| `src/transition-xml.mjs` / `src/transition-plan.mjs` | R4 原生 `<transition>` 解析、切点表构造、span 级 add/update/remove、批次规划与去重绑定计算 | 不以预渲染/叠层冒充原生转场；不增加主轨总时长；不推断未验证的 `<multi>` 切点 |
 
 ## 直接外部编辑工作原理（POC 实测协议）
 
