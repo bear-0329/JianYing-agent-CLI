@@ -228,6 +228,7 @@ function indexBaselineManifest(baselineManifest) {
 export async function auditMaterials(inventory, {
   mode = 'quick',
   allowedRoots = null,
+  filterPaths = null,
   includePaths = null,
   baselineManifest = null,
   forceRehash = false,
@@ -249,15 +250,16 @@ export async function auditMaterials(inventory, {
 
   const startedAt = Date.now();
   const baseline = indexBaselineManifest(baselineManifest);
-  const includeSet = Array.isArray(includePaths) && includePaths.length
-    ? new Set(includePaths.map((p) => canonicalizeLocalPath(p).canonicalPath))
+  const filterSet = Array.isArray(filterPaths) && filterPaths.length
+    ? new Set(filterPaths.map((p) => canonicalizeLocalPath(p).canonicalPath))
     : null;
 
-  // Build candidate list: all local files from inventory (plus optional extra includePaths for dedup tests)
+  // Build candidate list: all local files from inventory (optionally narrowed by filterPaths),
+  // plus any extra external comparison paths passed via includePaths (marked fromInventory: false).
   const targetFiles = [];
   const seenKeys = new Set();
   for (const f of inventory.files || []) {
-    if (includeSet && !includeSet.has(f.canonicalPath) && !f.originalPaths.some((p) => includeSet.has(resolve(p)))) {
+    if (filterSet && !filterSet.has(f.canonicalPath) && !f.originalPaths.some((p) => filterSet.has(resolve(p)))) {
       continue;
     }
     targetFiles.push({

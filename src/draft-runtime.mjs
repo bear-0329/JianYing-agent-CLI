@@ -1106,20 +1106,34 @@ export class DraftRuntimeClient {
 
       const applied = await this._applyStagedEdit({ expectedStateHash });
 
-      // Readback verification: confirm every relinked segId points to newFilePath and preserved timing
+      // Readback verification: confirm every relinked segment points to newFilePath and preserved timing.
+      // Note: JianYing 12.1+ blueprint compiler reassigns a new UUID seg_id when replacing a segment's
+      // material `ref`; match by segId first, then by exact (xmlId, nodeType, container, startMs,
+      // timelineDurationMs, materialStartMs) while verifying newFilePath binding and surfacing
+      // `{ oldSegId, newSegId, segIdReassigned }` explicitly.
       const invAfter = this.inspectMaterials({ projectId });
       const newCanon = canonicalizeLocalPath(absNewPath).canonicalPath;
-      const afterBySeg = new Map();
-      for (const u of invAfter.usages) {
-        if (u.isDirectMedia && u.segId) afterBySeg.set(u.segId, u);
-      }
+      const afterDirectUsages = invAfter.usages.filter((u) => u.isDirectMedia);
+      const claimedAfterIdx = new Set();
 
       const verifiedSegments = [];
       for (const beforeU of targetUsages) {
-        const afterU = afterBySeg.get(beforeU.segId);
-        if (!afterU) {
-          throw fail('DRAFT_READBACK_MISMATCH', `Relinked segment segId="${beforeU.segId}" missing on readback`, { segId: beforeU.segId });
+        let matchIdx = afterDirectUsages.findIndex((u, idx) => !claimedAfterIdx.has(idx) && u.segId === beforeU.segId);
+        if (matchIdx < 0) {
+          matchIdx = afterDirectUsages.findIndex((u, idx) => !claimedAfterIdx.has(idx)
+            && u.nodeType === beforeU.nodeType
+            && u.container === beforeU.container
+            && (u.xmlId === beforeU.xmlId || (u.startMs === beforeU.startMs && u.timelineDurationMs === beforeU.timelineDurationMs))
+            && (beforeU.materialStartMs === null || u.materialStartMs === beforeU.materialStartMs)
+            && (beforeU.timelineDurationMs === null || u.timelineDurationMs === beforeU.timelineDurationMs));
         }
+        if (matchIdx < 0) {
+          throw fail('DRAFT_READBACK_MISMATCH', `Relinked segment segId="${beforeU.segId}" (xmlId="${beforeU.xmlId}") missing on readback`, {
+            segId: beforeU.segId, xmlId: beforeU.xmlId,
+          });
+        }
+        claimedAfterIdx.add(matchIdx);
+        const afterU = afterDirectUsages[matchIdx];
         const afterFile = invAfter.files.find((f) => f.fileKey === afterU.fileKey || f.assetRefs.includes(afterU.assetRef));
         if (!afterFile || afterFile.canonicalPath !== newCanon) {
           throw fail('DRAFT_READBACK_MISMATCH', `Relinked segment segId="${beforeU.segId}" did not bind to ${newCanon} on readback`, {
@@ -1134,6 +1148,9 @@ export class DraftRuntimeClient {
         }
         verifiedSegments.push({
           segId: afterU.segId,
+          oldSegId: beforeU.segId,
+          newSegId: afterU.segId,
+          segIdReassigned: afterU.segId !== beforeU.segId,
           xmlId: afterU.xmlId,
           nodeType: afterU.nodeType,
           oldAssetRef: beforeU.assetRef,

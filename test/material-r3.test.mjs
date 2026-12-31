@@ -475,6 +475,8 @@ test('R3-C: DraftRuntimeClient.relinkMaterial executes atomic relink and rejects
       if (op === 'applyBlueprintTarget') {
         state.applies += 1;
         state.xml = readFileSync(join(params.workspaceRef, 'target_draft.xml'), 'utf8');
+        // Simulate JianYing 12.1+ assigning new UUIDs to segments whose material ref changed
+        state.idMap = state.idMap.map((m) => (m.xml_id === 'v1' || m.xml_id === 'v3' ? { ...m, seg_id: `${m.seg_id}-NEW` } : m));
         state.rev += 1;
         this._syncWs(params.workspaceRef);
         return { ok: true, revision: state.rev, envelope: { err_code: 0, result: { segment_count: 3 } }, draftSnapshot: { rev: state.rev, segments: 3 } };
@@ -519,6 +521,9 @@ test('R3-C: DraftRuntimeClient.relinkMaterial executes atomic relink and rejects
   assert.equal(relRes.commitStats.writeAttempts, 1);
   assert.equal(relRes.untouchedCounts.subtitle, 1);
   assert.equal(relRes.relinkedSegments[0].materialStartMs, 0);
+  assert.equal(relRes.relinkedSegments[0].oldSegId, 'SEG-V1');
+  assert.equal(relRes.relinkedSegments[0].newSegId, 'SEG-V1-NEW');
+  assert.equal(relRes.relinkedSegments[0].segIdReassigned, true);
   assert.equal(relRes.relinkedSegments[1].materialStartMs, 1000);
   await client.close();
 
