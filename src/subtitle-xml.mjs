@@ -31,13 +31,16 @@ export const ALLOWED_SUBTITLE_STYLE_KEYS = Object.freeze([
 ]);
 
 export const DEFAULT_SUBTITLE_STYLE = Object.freeze({
-  size: 12,
+  size: 8,
   color: '#FFFFFF',
   bold: false,
   alpha: 1,
   alignment: 'center',
   x: 0,
-  y: -0.78,
+  y: -0.72,
+  offsetY: '-36%',
+  maxWidth: '84%',
+  overflow: 'wrap',
   scale: 1,
   rotation: 0,
 });

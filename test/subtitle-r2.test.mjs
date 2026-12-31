@@ -167,17 +167,19 @@ test('parseBlueprintDraft separates native <subtitle> from <text>, avoids blank 
 });
 
 test('buildSubtitleXml never emits time.speed and updateSubtitleInXml preserves unbounded max_width=-1', () => {
-  const absXml = buildSubtitleXml({
+  const defaultXml = buildSubtitleXml({
     id: 'sub1',
     startMs: 500,
     endMs: 1500,
     text: '第一行\n第二行 & "测试"',
     style: { size: 14, color: '#FFD400', bold: true, outlineColor: '#000000', outlineWidth: 15 },
   });
-  assert.doesNotMatch(absXml, /\bspeed=/);
-  assert.match(absXml, /<subtitle id="sub1"/);
-  assert.match(absXml, /text="第一行&#10;第二行 &amp; &quot;测试&quot;"/);
-  assert.match(absXml, /max_width="-1" max_height="-1"/);
+  assert.doesNotMatch(defaultXml, /\bspeed=/);
+  assert.match(defaultXml, /<subtitle id="sub1"/);
+  assert.match(defaultXml, /text="第一行&#10;第二行 &amp; &quot;测试&quot;"/);
+  assert.match(defaultXml, /max_width="84%"/);
+  assert.match(defaultXml, /overflow="wrap"/);
+  assert.match(defaultXml, /offset_y="-36%"/);
 
   const wrapXml = buildSubtitleXml({
     id: 'sub2',
