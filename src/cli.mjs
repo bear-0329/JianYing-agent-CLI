@@ -120,7 +120,7 @@ async function main() {
       '  run-export          --project-id <id> (--operations <json> | --ops-file <path>) --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video]',
       '  run-create-export   --name <name> (--operations <json> | --ops-file <path>) --directory <abs dir> [--title t] [--resolution 480P] [--format MP4] [--frame-rate 30] [--outputs video]',
       '',
-      '  Operations JSON supports 12 types (1-200 items): set_canvas, add_video, add_audio, add_image, add_text, update_text, import_subtitles, update_subtitle, shift_subtitles, delete_subtitles, replace_subtitles, set_subtitle_style.',
+      '  Operations JSON supports 15 types (1-200 items): set_canvas, add_video, add_audio, add_image, add_text, update_text, import_subtitles, update_subtitle, shift_subtitles, delete_subtitles, replace_subtitles, set_subtitle_style, add_transition, update_transition, remove_transition.',
       '  Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
       '',
       'Auxiliary blueprint commands (require a lyra-cli-authorized host shell; write lyra shadow workspace only):',

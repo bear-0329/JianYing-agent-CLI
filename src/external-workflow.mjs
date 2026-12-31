@@ -17,7 +17,8 @@ import { resolvePlainTextTarget, filterDraftInspection } from './draft-xml.mjs';
 import { normalizeSubtitleCues, serializeSrt } from './subtitle-srt.mjs';
 import { validateSubtitleStyle, planSubtitleOperations } from './subtitle-xml.mjs';
 import { auditMaterials as auditMaterialsCore, planRelink as planRelinkCore } from './material-audit.mjs';
-import { validateNativeSearchArgs } from './native-catalog.mjs';
+import { validateNativeSearchArgs, validatePlatformResourceId } from './native-catalog.mjs';
+import { TRANSITION_OPERATION_TYPES, planTransitionOperations } from './transition-plan.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
 export const MAX_OPERATIONS = 200;
@@ -98,6 +99,9 @@ const OPERATION_KEYS = {
   delete_subtitles: ['type', 'segIds', 'expectedStateHash'],
   replace_subtitles: ['type', 'segIds', 'srtText', 'cues', 'expectedStateHash', 'style', 'allowOverlap', 'allowOutOfBounds'],
   set_subtitle_style: ['type', 'segIds', 'style', 'expectedStateHash'],
+  add_transition: ['type', 'leftSegId', 'rightSegId', 'platformResourceId', 'resourceType', 'keyword', 'durationMs', 'expectedStateHash'],
+  update_transition: ['type', 'leftSegId', 'rightSegId', 'durationMs', 'platformResourceId', 'resourceType', 'keyword', 'expectedDurationMs', 'expectedPlatformResourceId', 'expectedStateHash'],
+  remove_transition: ['type', 'leftSegId', 'rightSegId', 'expectedDurationMs', 'expectedPlatformResourceId', 'expectedStateHash'],
 };
 
 function checkOperationKeys(op, index, type) {
@@ -313,6 +317,78 @@ export function validateOperations(operations) {
       const style = validateSubtitleStyle(raw.style, { requireNonEmpty: true });
       return { ...raw, segIds, style };
     }
+    if (TRANSITION_OPERATION_TYPES.has(type)) {
+      if (typeof raw.leftSegId !== 'string' || !raw.leftSegId.trim()) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].leftSegId must be a non-empty string`);
+      }
+      if (typeof raw.rightSegId !== 'string' || !raw.rightSegId.trim()) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].rightSegId must be a non-empty string`);
+      }
+      if (raw.expectedStateHash !== undefined && (typeof raw.expectedStateHash !== 'string' || !raw.expectedStateHash.trim())) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].expectedStateHash must be a non-empty string when provided`);
+      }
+      if (raw.resourceType !== undefined && raw.resourceType !== 'transition') {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].resourceType must be "transition" when provided`);
+      }
+      if (raw.keyword !== undefined && typeof raw.keyword !== 'string') {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].keyword must be a string when provided`);
+      }
+      if (type === 'add_transition') {
+        const platformResourceId = validatePlatformResourceId(raw.platformResourceId, `operations[${index}].platformResourceId`);
+        if (!Number.isInteger(raw.durationMs) || raw.durationMs <= 0) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}].durationMs must be a positive integer`);
+        }
+        return {
+          type,
+          leftSegId: raw.leftSegId.trim(),
+          rightSegId: raw.rightSegId.trim(),
+          platformResourceId,
+          durationMs: raw.durationMs,
+          ...(raw.resourceType !== undefined ? { resourceType: raw.resourceType } : {}),
+          ...(raw.keyword !== undefined ? { keyword: raw.keyword } : {}),
+          ...(raw.expectedStateHash !== undefined ? { expectedStateHash: raw.expectedStateHash } : {}),
+        };
+      }
+      if (type === 'update_transition') {
+        if (raw.durationMs === undefined && raw.platformResourceId === undefined) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}] (update_transition) must specify at least one of durationMs or platformResourceId`);
+        }
+        let platformResourceId;
+        if (raw.platformResourceId !== undefined) {
+          platformResourceId = validatePlatformResourceId(raw.platformResourceId, `operations[${index}].platformResourceId`);
+        }
+        checkOptionalNumber(raw, 'durationMs', index, { integer: true, min: 1 });
+        checkOptionalNumber(raw, 'expectedDurationMs', index, { min: 0.001 });
+        if (raw.expectedPlatformResourceId !== undefined) {
+          validatePlatformResourceId(raw.expectedPlatformResourceId, `operations[${index}].expectedPlatformResourceId`);
+        }
+        return {
+          type,
+          leftSegId: raw.leftSegId.trim(),
+          rightSegId: raw.rightSegId.trim(),
+          ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
+          ...(platformResourceId !== undefined ? { platformResourceId } : {}),
+          ...(raw.resourceType !== undefined ? { resourceType: raw.resourceType } : {}),
+          ...(raw.keyword !== undefined ? { keyword: raw.keyword } : {}),
+          ...(raw.expectedDurationMs !== undefined ? { expectedDurationMs: raw.expectedDurationMs } : {}),
+          ...(raw.expectedPlatformResourceId !== undefined ? { expectedPlatformResourceId: raw.expectedPlatformResourceId.trim() } : {}),
+          ...(raw.expectedStateHash !== undefined ? { expectedStateHash: raw.expectedStateHash } : {}),
+        };
+      }
+      // remove_transition
+      checkOptionalNumber(raw, 'expectedDurationMs', index, { min: 0.001 });
+      if (raw.expectedPlatformResourceId !== undefined) {
+        validatePlatformResourceId(raw.expectedPlatformResourceId, `operations[${index}].expectedPlatformResourceId`);
+      }
+      return {
+        type,
+        leftSegId: raw.leftSegId.trim(),
+        rightSegId: raw.rightSegId.trim(),
+        ...(raw.expectedDurationMs !== undefined ? { expectedDurationMs: raw.expectedDurationMs } : {}),
+        ...(raw.expectedPlatformResourceId !== undefined ? { expectedPlatformResourceId: raw.expectedPlatformResourceId.trim() } : {}),
+        ...(raw.expectedStateHash !== undefined ? { expectedStateHash: raw.expectedStateHash } : {}),
+      };
+    }
     // add_text
     if (typeof raw.text !== 'string' || !raw.text.length) throw fail('INVALID_OPERATIONS', `operations[${index}].text must be a non-empty string`);
     checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
@@ -393,6 +469,7 @@ export async function editDraftDirect({
     // or invalid/missing update_text / subtitle operations reject with ZERO writes.
     const updateOps = ops.filter((o) => o.type === 'update_text');
     const subtitleOps = ops.filter((o) => SUBTITLE_OPERATION_TYPES.has(o.type));
+    const transitionOps = ops.filter((o) => TRANSITION_OPERATION_TYPES.has(o.type));
     const currentInfo = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
     const isEmptyDraft = (currentInfo?.segmentCount ?? 0) === 0;
     if (isEmptyDraft && subtitleOps.length > 0) {
@@ -400,7 +477,12 @@ export async function editDraftDirect({
         stage: 'preflight',
       });
     }
-    if ((updateOps.length > 0 || subtitleOps.length > 0) && typeof runtime.inspect === 'function') {
+    if (isEmptyDraft && transitionOps.length > 0) {
+      throw fail('TRANSITION_REQUIRES_SEEDED_MAIN', 'Transition operations require an existing seeded <main> track with at least two adjacent video clips.', {
+        stage: 'preflight',
+      });
+    }
+    if ((updateOps.length > 0 || subtitleOps.length > 0 || transitionOps.length > 0) && typeof runtime.inspect === 'function') {
       const initialParsed = runtime.inspect({ projectId });
       for (const op of ops) {
         if (op.expectedStateHash !== undefined) {
@@ -422,14 +504,17 @@ export async function editDraftDirect({
       if (subtitleOps.length > 0) {
         planSubtitleOperations(initialParsed, subtitleOps);
       }
+      if (transitionOps.length > 0) {
+        planTransitionOperations(initialParsed, transitionOps);
+      }
     }
 
     // Unified batch path for DraftRuntimeClient:
-    // - Non-empty draft with >= 2 ops OR containing any R2 subtitle op: single applyBatch
-    //   (unified precheck + 1 apply + 1 write).
-    // - Empty draft with > 2 ops (non-subtitle): seed <main> with first add_video then batch remaining.
+    // - Non-empty draft with >= 2 ops OR containing any R2 subtitle / R4 transition op: single applyBatch
+    //   (unified precheck + deduplicated resource bind + 1 apply + 1 write).
+    // - Empty draft with > 2 ops (non-subtitle/non-transition): seed <main> with first add_video then batch remaining.
     const shouldBatch = typeof runtime.applyBatch === 'function' && (
-      (!isEmptyDraft && (ops.length >= 2 || subtitleOps.length > 0))
+      (!isEmptyDraft && (ops.length >= 2 || subtitleOps.length > 0 || transitionOps.length > 0))
       || (isEmptyDraft && ops.length > 2)
     );
     if (shouldBatch) {
@@ -499,6 +584,12 @@ export async function editDraftDirect({
       else if (op.type === 'add_text') {
         const { type: _type, ...textOptions } = op;
         result = await runtime.addText(textOptions);
+      } else if (op.type === 'add_transition' && typeof runtime.addTransition === 'function') {
+        result = await runtime.addTransition(op);
+      } else if (op.type === 'update_transition' && typeof runtime.updateTransition === 'function') {
+        result = await runtime.updateTransition(op);
+      } else if (op.type === 'remove_transition' && typeof runtime.removeTransition === 'function') {
+        result = await runtime.removeTransition(op);
       } else {
         throw fail('INVALID_OPERATIONS', `Unsupported operation type: ${String(op.type)}`);
       }
@@ -722,6 +813,8 @@ export async function preflightDraftOperations({
     const parsed = runtime.inspect({ projectId });
     const subtitleOps = ops.filter((o) => SUBTITLE_OPERATION_TYPES.has(o.type));
     const subtitlePlan = subtitleOps.length ? planSubtitleOperations(parsed, subtitleOps, { fps }) : null;
+    const transitionOps = ops.filter((o) => TRANSITION_OPERATION_TYPES.has(o.type));
+    const transitionPlan = transitionOps.length ? planTransitionOperations(parsed, transitionOps) : null;
     return {
       ok: true,
       dryRun: true,
@@ -734,6 +827,8 @@ export async function preflightDraftOperations({
         mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: false,
       },
       subtitlePlan,
+      transitionPlan,
+      cutpoints: parsed.cutpoints || [],
     };
   } finally {
     if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }

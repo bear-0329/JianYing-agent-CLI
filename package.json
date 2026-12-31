@@ -9,7 +9,7 @@
     "jianying-mcp": "src/mcp.mjs"
   },
   "scripts": {
-    "test": "node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/material-r3.test.mjs test/transition-r4-a0.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs"
+    "test": "node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/material-r3.test.mjs test/transition-r4-a0.test.mjs test/transition-r4.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs"
   },
   "engines": {
     "node": ">=18.17.0"
@@ -25,6 +25,8 @@
     "./material-inventory": "./src/material-inventory.mjs",
     "./material-audit": "./src/material-audit.mjs",
     "./native-catalog": "./src/native-catalog.mjs",
+    "./transition-xml": "./src/transition-xml.mjs",
+    "./transition-plan": "./src/transition-plan.mjs",
     "./external-workflow": "./src/external-workflow.mjs",
     "./mcp": "./src/mcp.mjs"
   },

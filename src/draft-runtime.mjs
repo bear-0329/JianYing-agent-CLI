@@ -50,6 +50,13 @@ import {
   sanitizeNativeErrorDetails,
   verifyExactBoundResource,
 } from './native-catalog.mjs';
+import {
+  applyTransitionXmlMutations,
+} from './transition-xml.mjs';
+import {
+  TRANSITION_OPERATION_TYPES,
+  planTransitionOperations,
+} from './transition-plan.mjs';
 
 function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
@@ -1309,6 +1316,8 @@ export class DraftRuntimeClient {
       'delete_subtitles', 'replace_subtitles', 'set_subtitle_style',
     ].includes(o.type));
     const subtitlePlan = subtitleOps.length ? planSubtitleOperations(parsed, subtitleOps, { fps }) : null;
+    const transitionOps = ops.filter((o) => TRANSITION_OPERATION_TYPES.has(o.type));
+    const transitionPlan = transitionOps.length ? planTransitionOperations(parsed, transitionOps) : null;
     return {
       ok: true,
       dryRun: true,
@@ -1327,6 +1336,8 @@ export class DraftRuntimeClient {
         persisted: false,
       },
       subtitlePlan,
+      transitionPlan,
+      cutpoints: parsed.cutpoints || [],
     };
   }
 
@@ -1644,6 +1655,7 @@ export class DraftRuntimeClient {
       let workingXml = baseXml;
       const preResolvedUpdates = new Map();
       const subtitleOpsWithIndex = [];
+      const transitionOpsWithIndex = [];
       let batchExpectedStateHash;
       let hasMutatingOp = false;
 
@@ -1725,6 +1737,8 @@ export class DraftRuntimeClient {
           hasMutatingOp = true;
         } else if (SUBTITLE_OP_TYPES.has(op.type)) {
           subtitleOpsWithIndex.push({ index: i, op });
+        } else if (TRANSITION_OPERATION_TYPES.has(op.type)) {
+          transitionOpsWithIndex.push({ index: i, op });
         } else {
           throw fail('INVALID_OPERATIONS', `Unsupported batch operation type: ${String(op.type)}`);
         }
@@ -1742,13 +1756,26 @@ export class DraftRuntimeClient {
         }
       }
 
-      // Pure no-op batch (e.g. import_subtitles with onDuplicate="skip" when all cues already exist):
+      // Plan and validate all transition operations together before any resource binding or write.
+      const transitionPlanByIndex = new Map();
+      let transitionPlan = null;
+      if (transitionOpsWithIndex.length > 0) {
+        transitionPlan = planTransitionOperations(parsedBefore, transitionOpsWithIndex.map((x) => x.op));
+        for (let k = 0; k < transitionOpsWithIndex.length; k++) {
+          const step = transitionPlan.steps[k];
+          transitionPlanByIndex.set(transitionOpsWithIndex[k].index, step);
+          if (!step.noop) hasMutatingOp = true;
+        }
+      }
+
+      // Pure no-op batch (e.g. import_subtitles skip or identical add/update transition):
       // perform ZERO apply / ZERO write / ZERO mirror.
       if (!hasMutatingOp) {
         trace.stage = 'noop';
         const commitStats = this._snapshotCommitStats(trace);
         return ops.map((op, i) => {
           const sp = subtitlePlanByIndex.get(i);
+          const tp = transitionPlanByIndex.get(i);
           return {
             type: op.type,
             ...(sp ? {
@@ -1758,6 +1785,16 @@ export class DraftRuntimeClient {
               skippedCount: sp.skippedCount,
               noOp: true,
               items: [],
+            } : {}),
+            ...(tp ? {
+              noop: true,
+              noOp: true,
+              cutpointIndex: tp.cutpointIndex,
+              leftSegId: tp.leftSegId,
+              rightSegId: tp.rightSegId,
+              platformResourceId: tp.platformResourceId,
+              requestedDurationMs: tp.requestedDurationMs,
+              actualDurationMs: tp.previousDurationMs ?? null,
             } : {}),
             revision: session.revision,
             commitStats,
@@ -1769,7 +1806,29 @@ export class DraftRuntimeClient {
       trace.stage = 'import_resources';
       const resourceByPath = mediaPaths.length ? await this._importMediaResources(mediaPaths) : new Map();
 
-      // Re-verify expectedStateHash after potentially slow media import before touching target_draft.xml.
+      // Phase 2b: bind deduplicated native transition resources inside the real target session workspace.
+      const boundTransitionRefById = new Map();
+      const boundTransitionStats = [];
+      if (transitionPlan && transitionPlan.requiredResources.length > 0) {
+        trace.stage = 'bind_transitions';
+        for (const req of transitionPlan.requiredResources) {
+          const boundRes = await this.bindNativeResource({
+            resourceId: req.platformResourceId,
+            type: req.type,
+            workspaceDir: session.workspaceDir,
+            keyword: req.keyword || '',
+          });
+          boundTransitionRefById.set(req.platformResourceId, boundRes.bound.workspaceAssetRef);
+          boundTransitionStats.push({
+            type: req.type,
+            platformResourceId: req.platformResourceId,
+            workspaceAssetRef: boundRes.bound.workspaceAssetRef,
+            resourceMapVerified: boundRes.bound.resourceMapVerified,
+          });
+        }
+      }
+
+      // Re-verify expectedStateHash after potentially slow media import / resource bind before touching target_draft.xml.
       if (batchExpectedStateHash !== undefined) {
         this._assertExpectedStateHash(session, batchExpectedStateHash, { stage: 'after_import' });
       }
@@ -1786,6 +1845,8 @@ export class DraftRuntimeClient {
       const expectedSubUpdates = [];
       const expectedSubDeletions = [];
       const expectedSubAdditions = [];
+      const transitionMutations = [];
+      const expectedTransitions = [];
       let expectedCanvas = null;
 
       for (let i = 0; i < ops.length; i++) {
@@ -1998,7 +2059,109 @@ export class DraftRuntimeClient {
             segIds: sp.items.map((x) => x.segId),
             style: sp.style,
           });
+        } else if (TRANSITION_OPERATION_TYPES.has(op.type)) {
+          const tp = transitionPlanByIndex.get(i);
+          if (tp.noop) {
+            opResults.push({
+              type: op.type,
+              noop: true,
+              noOp: true,
+              cutpointIndex: tp.cutpointIndex,
+              leftSegId: tp.leftSegId,
+              rightSegId: tp.rightSegId,
+              platformResourceId: tp.platformResourceId,
+              requestedDurationMs: tp.requestedDurationMs,
+              actualDurationMs: tp.previousDurationMs ?? null,
+            });
+          } else if (tp.action === 'add') {
+            const assetRef = boundTransitionRefById.get(tp.platformResourceId);
+            const transitionXmlId = `ext-tr-${randomUUID().slice(0, 8)}`;
+            transitionMutations.push({
+              action: 'add',
+              leftXmlId: tp.leftXmlId,
+              transitionXmlId,
+              assetRef,
+              durationMs: tp.requestedDurationMs,
+            });
+            expectedTransitions.push({
+              opResultIndex: opResults.length,
+              action: 'add',
+              leftSegId: tp.leftSegId,
+              leftXmlId: tp.leftXmlId,
+              rightSegId: tp.rightSegId,
+              assetRef,
+              platformResourceId: tp.platformResourceId,
+              requestedDurationMs: tp.requestedDurationMs,
+            });
+            opResults.push({
+              type: op.type,
+              noop: false,
+              cutpointIndex: tp.cutpointIndex,
+              leftSegId: tp.leftSegId,
+              rightSegId: tp.rightSegId,
+              resourceRef: assetRef,
+              platformResourceId: tp.platformResourceId,
+              requestedDurationMs: tp.requestedDurationMs,
+              boundResourceCount: boundTransitionStats.length,
+            });
+          } else if (tp.action === 'update') {
+            const assetRef = tp.resourceChanged ? boundTransitionRefById.get(tp.platformResourceId) : undefined;
+            transitionMutations.push({
+              action: 'update',
+              leftXmlId: tp.leftXmlId,
+              ...(assetRef !== undefined ? { assetRef } : {}),
+              ...(tp.durationChanged ? { durationMs: tp.requestedDurationMs } : {}),
+            });
+            expectedTransitions.push({
+              opResultIndex: opResults.length,
+              action: 'update',
+              leftSegId: tp.leftSegId,
+              leftXmlId: tp.leftXmlId,
+              rightSegId: tp.rightSegId,
+              ...(assetRef !== undefined ? { assetRef } : {}),
+              platformResourceId: tp.platformResourceId,
+              requestedDurationMs: tp.requestedDurationMs,
+            });
+            opResults.push({
+              type: op.type,
+              noop: false,
+              cutpointIndex: tp.cutpointIndex,
+              leftSegId: tp.leftSegId,
+              rightSegId: tp.rightSegId,
+              ...(assetRef !== undefined ? { resourceRef: assetRef } : {}),
+              platformResourceId: tp.platformResourceId,
+              requestedDurationMs: tp.requestedDurationMs,
+              previousDurationMs: tp.previousDurationMs,
+              previousPlatformResourceId: tp.previousPlatformResourceId,
+              boundResourceCount: boundTransitionStats.length,
+            });
+          } else if (tp.action === 'remove') {
+            transitionMutations.push({
+              action: 'remove',
+              leftXmlId: tp.leftXmlId,
+            });
+            expectedTransitions.push({
+              opResultIndex: opResults.length,
+              action: 'remove',
+              leftSegId: tp.leftSegId,
+              leftXmlId: tp.leftXmlId,
+              rightSegId: tp.rightSegId,
+            });
+            opResults.push({
+              type: op.type,
+              noop: false,
+              cutpointIndex: tp.cutpointIndex,
+              leftSegId: tp.leftSegId,
+              rightSegId: tp.rightSegId,
+              removedDurationMs: tp.previousDurationMs,
+              removedPlatformResourceId: tp.previousPlatformResourceId,
+            });
+          }
         }
+      }
+
+      if (transitionMutations.length > 0) {
+        xml = applyTransitionXmlMutations(xml, transitionMutations).xml;
       }
 
       if (mainFragments.length > 0) {
@@ -2046,9 +2209,63 @@ export class DraftRuntimeClient {
         }
       }
 
-      const needsStructuredReadback = expectedTextUpdates.length > 0 || expectedSubUpdates.length > 0 || expectedSubDeletions.length > 0 || expectedSubAdditions.length > 0;
+      const needsStructuredReadback = expectedTextUpdates.length > 0
+        || expectedSubUpdates.length > 0
+        || expectedSubDeletions.length > 0
+        || expectedSubAdditions.length > 0
+        || expectedTransitions.length > 0;
+      let readbackStateHash = null;
       if (needsStructuredReadback) {
         const readbackParsed = this.inspect();
+        readbackStateHash = readbackParsed.state?.stateHash ?? null;
+        for (const expTr of expectedTransitions) {
+          let seg = readbackParsed.segments.find((s) => s.segId === expTr.leftSegId) || null;
+          let segIdReassigned = false;
+          if (!seg) {
+            const byXml = readbackParsed.segments.filter((s) => s.xmlId === expTr.leftXmlId);
+            if (byXml.length === 1 && byXml[0].type === 'video') {
+              seg = byXml[0];
+              segIdReassigned = Boolean(seg.segId && seg.segId !== expTr.leftSegId);
+            } else {
+              throw fail('DRAFT_READBACK_MISMATCH', `Transition left segment ${expTr.leftSegId} (xmlId=${expTr.leftXmlId}) not found after apply`, { expTr });
+            }
+          }
+          const targetRes = opResults[expTr.opResultIndex];
+          if (expTr.action === 'remove') {
+            if (seg.transition) {
+              throw fail('DRAFT_READBACK_MISMATCH', `Removed transition on segment ${expTr.leftSegId} is still present on readback`, { expTr, transition: seg.transition });
+            }
+            targetRes.removed = true;
+            targetRes.oldSegId = expTr.leftSegId;
+            targetRes.newSegId = seg.segId;
+            targetRes.segIdReassigned = segIdReassigned;
+            targetRes.stateHashAfter = readbackStateHash;
+          } else {
+            if (!seg.transition) {
+              throw fail('DRAFT_READBACK_MISMATCH', `Transition (${expTr.action}) on segment ${expTr.leftSegId} is missing on readback`, { expTr });
+            }
+            const actualDurationMs = seg.transition.durationMs;
+            if (actualDurationMs === null || Math.abs(actualDurationMs - expTr.requestedDurationMs) > 40) {
+              throw fail('DRAFT_READBACK_MISMATCH', `Transition duration mismatch on segment ${expTr.leftSegId}: requested ${expTr.requestedDurationMs}ms, got ${actualDurationMs}ms`, {
+                expTr, actualDurationMs,
+              });
+            }
+            if (expTr.platformResourceId && seg.transition.platformResourceId && seg.transition.platformResourceId !== expTr.platformResourceId) {
+              throw fail('DRAFT_READBACK_MISMATCH', `Transition platformResourceId mismatch on segment ${expTr.leftSegId}: expected ${expTr.platformResourceId}, got ${seg.transition.platformResourceId}`, {
+                expTr, actualPlatformResourceId: seg.transition.platformResourceId,
+              });
+            }
+            targetRes.transitionXmlId = seg.transition.xmlId;
+            targetRes.resourceRef = seg.transition.assetRef ?? targetRes.resourceRef ?? null;
+            targetRes.platformResourceId = seg.transition.platformResourceId ?? expTr.platformResourceId;
+            targetRes.actualDurationMs = actualDurationMs;
+            targetRes.durationSnapped = Math.abs(actualDurationMs - expTr.requestedDurationMs) > 0.01;
+            targetRes.oldSegId = expTr.leftSegId;
+            targetRes.newSegId = seg.segId;
+            targetRes.segIdReassigned = segIdReassigned;
+            targetRes.stateHashAfter = readbackStateHash;
+          }
+        }
         for (const upd of expectedTextUpdates) {
           this._verifyUpdatedTextReadback(readbackParsed, upd);
         }
@@ -2128,7 +2345,7 @@ export class DraftRuntimeClient {
       return opResults.map((r) => ({
         ...r,
         revision: session.revision,
-        ...(r.type === 'update_text' || SUBTITLE_OP_TYPES.has(r.type) ? { contentVerified: true } : { refVerified: true }),
+        ...(r.type === 'update_text' || SUBTITLE_OP_TYPES.has(r.type) ? { contentVerified: true } : (TRANSITION_OPERATION_TYPES.has(r.type) ? { transitionVerified: true } : { refVerified: true })),
         commitStats,
         ...(warnings.length ? { warnings } : {}),
         committedBytes: applied.committed.bytes,
@@ -2137,6 +2354,18 @@ export class DraftRuntimeClient {
     } finally {
       this._activeTrace = null;
     }
+  }
+
+  async addTransition(options) {
+    return (await this.applyBatch([{ ...options, type: 'add_transition' }]))[0];
+  }
+
+  async updateTransition(options) {
+    return (await this.applyBatch([{ ...options, type: 'update_transition' }]))[0];
+  }
+
+  async removeTransition(options) {
+    return (await this.applyBatch([{ ...options, type: 'remove_transition' }]))[0];
   }
 
   /**

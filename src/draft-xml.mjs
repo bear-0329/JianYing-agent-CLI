@@ -2,6 +2,11 @@
 // Zero external dependencies, no filesystem/runtime I/O — fully testable offline.
 
 import { BlueprintKitError } from './errors.mjs';
+import {
+  extractTransitionFromNode,
+  buildCutpointsAndTransitions,
+  diffDraftTransitions,
+} from './transition-xml.mjs';
 
 function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
@@ -201,6 +206,9 @@ export function parseBlueprintDraft({
       const bgEl = node.children.find((c) => c.tag === 'text_background') || null;
       const fadeEl = node.children.find((c) => c.tag === 'fade') || null;
       const keyframesEl = node.children.find((c) => c.tag === 'keyframes') || null;
+      const transition = (tag === 'video' || tag === 'image')
+        ? extractTransitionFromNode(node, { resourceByRef, idByXmlId })
+        : null;
 
       const directStartMs = parseFiniteNum(timeEl?.attrs.start);
       const directDurationMs = parseFiniteNum(timeEl?.attrs.duration);
@@ -344,6 +352,7 @@ export function parseBlueprintDraft({
         fade: fadeEl ? { inMs: parseFiniteNum(fadeEl.attrs.in), outMs: parseFiniteNum(fadeEl.attrs.out) } : null,
         keyframeCount: keyframesEl ? keyframesEl.children.filter((c) => c.tag === 'keyframe').length : 0,
         transform: transformEl ? { ...transformEl.attrs } : null,
+        ...(tag === 'video' || tag === 'image' ? { transition } : {}),
         ...(isTextLike ? {
           text: plainText,
           subCount: subs.length,
@@ -407,6 +416,7 @@ export function parseBlueprintDraft({
     }
   }
 
+  const { cutpoints, transitions } = buildCutpointsAndTransitions(segments);
   const manifest = extractSelectionManifest(selectionIndex);
   const totalDurationMs = maxEndMs;
   const normalizedHash = typeof draftInfoHash === 'string' && draftInfoHash.trim() ? draftInfoHash.trim() : null;
@@ -442,7 +452,10 @@ export function parseBlueprintDraft({
     counts: {
       total: segments.length,
       ...counts,
+      transition: transitions.length,
     },
+    cutpoints,
+    transitions,
     resources: Array.from(resourceUsages.values()).map((r) => ({
       ...r,
       usageCount: r.xmlIds.length,
@@ -643,6 +656,7 @@ function segmentSemanticProjection(seg) {
     subCount: seg.subCount ?? null,
     style: seg.style ?? null,
     transform: seg.transform ?? null,
+    transition: seg.transition ?? null,
   };
 }
 
@@ -707,6 +721,7 @@ export function diffDraftSegments(beforeParsed, afterParsed) {
     removed,
     changed,
     unchanged,
+    transitions: diffDraftTransitions(beforeParsed, afterParsed),
     summary: {
       beforeCount: beforeMap.size,
       afterCount: afterMap.size,

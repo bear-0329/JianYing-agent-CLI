@@ -81,6 +81,17 @@ export {
   verifyExactBoundResource,
 } from './native-catalog.mjs';
 export {
+  extractTransitionFromNode,
+  buildCutpointsAndTransitions,
+  formatTransitionDurationMs,
+  applyTransitionXmlMutations,
+  diffDraftTransitions,
+} from './transition-xml.mjs';
+export {
+  TRANSITION_OPERATION_TYPES,
+  planTransitionOperations,
+} from './transition-plan.mjs';
+export {
   inspectDraft,
   inspectDraftDirect,
   preflightDraftOperations,
