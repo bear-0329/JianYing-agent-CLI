@@ -538,6 +538,7 @@ test('R2 empty draft rejects subtitle ops with SUBTITLE_REQUIRES_SEEDED_MAIN and
       projectId: 'p-empty',
       draftDir,
       operations: [{ type: 'import_subtitles', srtText: SIX_CUE_SRT }],
+      bridge: { async getEditorState() { return { ready: true, projectId: 'other-proj' }; } },
       runtimeFactory: () => ({
         async start() {},
         async openDraft() {},
