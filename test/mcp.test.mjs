@@ -144,7 +144,7 @@ test('ping returns an empty result', async () => {
   assert.deepEqual(res, { jsonrpc: '2.0', id: 'p-1', result: {} });
 });
 
-test('tools/list exposes all eleven real-draft tools (6 R1/R2 + 5 R3) with complete schemas', async () => {
+test('tools/list exposes all seventeen real-draft tools (6 R1/R2 + 5 R3 + 6 R6) with complete schemas', async () => {
   const handle = createMcpHandler({ client: new FakeClient() });
   const res = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const names = res.result.tools.map((t) => t.name);
@@ -160,8 +160,14 @@ test('tools/list exposes all eleven real-draft tools (6 R1/R2 + 5 R3) with compl
     'jianying_plan_relink',
     'jianying_relink_material',
     'jianying_search_native_resources',
+    'jianying_plan_archive',
+    'jianying_create_archive',
+    'jianying_verify_archive',
+    'jianying_plan_restore',
+    'jianying_restore_archive',
+    'jianying_compare_archive',
   ]);
-  assert.equal(MCP_TOOLS.length, 11);
+  assert.equal(MCP_TOOLS.length, 17);
   assert.equal(names.some((n) => /blueprint|add_text|lyra/i.test(n)), false, 'shadow-only blueprint tools must not be exposed');
   const byName = Object.fromEntries(res.result.tools.map((t) => [t.name, t]));
   for (const tool of res.result.tools) {
@@ -502,6 +508,7 @@ test('stdio child process: stdout contains only valid JSON-RPC 2.0 messages and 
   assert.deepEqual(byId['2'].result.tools.map((t) => t.name), [
     'jianying_create_draft', 'jianying_inspect_draft', 'jianying_get_preview_state', 'jianying_edit_task', 'jianying_export', 'jianying_run_create_edit_and_export',
     'jianying_list_materials', 'jianying_audit_materials', 'jianying_plan_relink', 'jianying_relink_material', 'jianying_search_native_resources',
+    'jianying_plan_archive', 'jianying_create_archive', 'jianying_verify_archive', 'jianying_plan_restore', 'jianying_restore_archive', 'jianying_compare_archive',
   ]);
   assert.deepEqual(byId['3'].result, {});
   assert.equal(byId['null'].error.code, -32700);
@@ -786,4 +793,50 @@ test('R2 MCP: jianying_inspect_draft forwards pagination/filter args and jianyin
   assert.equal(impBody.ok, true);
   assert.equal(impBody.edit.summary.counts.import_subtitles, 1);
   assert.equal(batchCalls.length, 1);
+});
+
+test('tools/call R6 archive tools validate arguments and perform offline verify/compare', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'jy-mcp-r6-'));
+  const client = new FakeClient({}, { draftsRoot: tmp, projects: [] });
+  const handle = createMcpHandler({ client, workflowOptions: { draftsRoot: tmp } });
+
+  const badVerify = await handle({
+    jsonrpc: '2.0', id: 701, method: 'tools/call',
+    params: { name: 'jianying_verify_archive', arguments: {} },
+  });
+  assert.equal(badVerify.result.isError, true);
+  assert.equal(parseText(badVerify.result).code, 'INVALID_ARGUMENTS');
+
+  const relVerify = await handle({
+    jsonrpc: '2.0', id: 702, method: 'tools/call',
+    params: { name: 'jianying_verify_archive', arguments: { archiveDir: 'relative/path' } },
+  });
+  const relBody = parseText(relVerify.result);
+  assert.equal(relBody.valid, false);
+  assert.equal(relBody.errors[0].code, 'INVALID_OPTIONS');
+
+  const missingDir = join(tmp, 'no-such-archive');
+  mkdirSync(missingDir);
+  const incVerify = await handle({
+    jsonrpc: '2.0', id: 703, method: 'tools/call',
+    params: { name: 'jianying_verify_archive', arguments: { archiveDir: missingDir } },
+  });
+  const incBody = parseText(incVerify.result);
+  assert.equal(incBody.valid, false);
+  assert.equal(incBody.complete, false);
+  assert.ok(incBody.errors.some((e) => e.code === 'ARCHIVE_INCOMPLETE'));
+
+  const badCmp = await handle({
+    jsonrpc: '2.0', id: 704, method: 'tools/call',
+    params: { name: 'jianying_compare_archive', arguments: { leftArchiveDir: missingDir } },
+  });
+  assert.equal(badCmp.result.isError, true);
+  assert.equal(parseText(badCmp.result).code, 'INVALID_ARGUMENTS');
+
+  const badRestore = await handle({
+    jsonrpc: '2.0', id: 705, method: 'tools/call',
+    params: { name: 'jianying_restore_archive', arguments: { archiveDir: missingDir, newProjectName: 'copy', managedMediaDir: join(tmp, 'media'), expectedManifestSha256: 'abc' } },
+  });
+  assert.equal(badRestore.result.isError, true);
+  assert.equal(parseText(badRestore.result).code, 'ARCHIVE_INVALID');
 });

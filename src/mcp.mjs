@@ -17,6 +17,12 @@ import {
   planRelink,
   relinkMaterial,
   searchNativeResources,
+  planArchive,
+  createArchive,
+  verifyArchive,
+  planRestore,
+  restoreArchiveWorkflow,
+  compareArchive,
   validateOperations,
   runDirectEditTask,
   runDirectCreateEditAndExport,
@@ -422,7 +428,7 @@ const OPERATION_SCHEMA = {
         hostSegId: { type: 'string', minLength: 1 },
         startMs: { type: 'integer', minimum: 0 },
         durationMs: { type: 'integer', minimum: 1 },
-        applyType: { type: 'string', enum: ['main', 'global'] },
+        applyType: { type: 'string', enum: ['global'] },
         platformResourceId: { type: 'string', minLength: 1 },
         keyword: { type: 'string' },
         sliderParams: { type: 'object' },
@@ -445,7 +451,7 @@ const OPERATION_SCHEMA = {
         sliderParams: { type: 'object' },
         startMs: { type: 'integer', minimum: 0 },
         durationMs: { type: 'integer', minimum: 1 },
-        applyType: { type: 'string', enum: ['main', 'global'] },
+        applyType: { type: 'string', enum: ['global'] },
         expectedStateHash: { type: 'string', minLength: 1 },
       },
       required: ['type'],
@@ -991,6 +997,150 @@ export const TOOL_DEFINITIONS = [
       } catch (error) {
         throw mapToolArgumentError(error);
       }
+    },
+  },
+  // ---- R6 Archive / Verify / Restore / Compare (6 tools -> 17 total) ----
+  {
+    name: 'jianying_plan_archive',
+    description: '只读分析剪映草稿完整依赖、时间线覆盖、外部资源与空间预算，不修改草稿或文件。 / Read-only archive dependency scan and space budget.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: s('草稿 projectId。', { type: 'string', minLength: 1 }),
+        destParentDir: s('可选：归档输出父目录（用于检查可用磁盘空间）。', { type: 'string', minLength: 1 }),
+        mode: s('quick 或 deep（默认 deep，计算完整 SHA-256）。', { type: 'string', enum: ['quick', 'deep'], default: 'deep' }),
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['projectId', 'destParentDir', 'mode']);
+      const projectId = requireString(args, 'projectId');
+      const destParentDir = optionalString(args, 'destParentDir');
+      const mode = optionalEnum(args, 'mode', ['quick', 'deep']) ?? 'deep';
+      return await planArchive({ projectId, destParentDir, mode, bridge: client, runtimeFactory: context.runtimeFactory, runtimeOptions: context.runtimeOptions });
+    },
+  },
+  {
+    name: 'jianying_create_archive',
+    description: '将已关闭的草稿打包为可校验、可搬移的版本化目录归档包（不修改源草稿与源媒体）。 / Create atomic verifiable directory archive.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: s('源草稿 projectId。', { type: 'string', minLength: 1 }),
+        destParentDir: s('归档包父目录绝对路径。', { type: 'string', minLength: 1 }),
+        expectedStateHash: s('源草稿主文件 SHA-256。', { type: 'string', minLength: 1 }),
+        archiveId: s('可选：自定义版本 ID。', { type: 'string', minLength: 1 }),
+        parentArchiveId: s('可选：父归档版本 ID。', { type: 'string', minLength: 1 }),
+        projectName: s('可选：归档显示名。', { type: 'string', minLength: 1 }),
+      },
+      required: ['projectId', 'destParentDir', 'expectedStateHash'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['projectId', 'destParentDir', 'expectedStateHash', 'archiveId', 'parentArchiveId', 'projectName']);
+      return await createArchive({
+        projectId: requireString(args, 'projectId'),
+        destParentDir: requireString(args, 'destParentDir'),
+        expectedStateHash: requireString(args, 'expectedStateHash'),
+        archiveId: optionalString(args, 'archiveId'),
+        parentArchiveId: optionalString(args, 'parentArchiveId'),
+        projectName: optionalString(args, 'projectName'),
+        bridge: client,
+        runtimeFactory: context.runtimeFactory,
+        runtimeOptions: context.runtimeOptions,
+      });
+    },
+  },
+  {
+    name: 'jianying_verify_archive',
+    description: '纯离线校验归档包完整性、SHA-256、路径安全与引用闭合（无需启动剪映）。 / Offline archive package integrity verification.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        archiveDir: s('归档包根目录绝对路径。', { type: 'string', minLength: 1 }),
+      },
+      required: ['archiveDir'],
+      additionalProperties: false,
+    },
+    async handler(args) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['archiveDir']);
+      return await verifyArchive(requireString(args, 'archiveDir'));
+    },
+  },
+  {
+    name: 'jianying_plan_restore',
+    description: '只读预演从归档包恢复独立剪映工程（检查包完整性、目标重名、空间与依赖）。 / Read-only restore preflight.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        archiveDir: s('归档包根目录绝对路径。', { type: 'string', minLength: 1 }),
+        newProjectName: s('目标新工程名称（严禁覆盖已有工程）。', { type: 'string', minLength: 1 }),
+        managedMediaDir: s('目标长期托管媒体目录绝对路径。', { type: 'string', minLength: 1 }),
+      },
+      required: ['archiveDir', 'newProjectName', 'managedMediaDir'],
+      additionalProperties: false,
+    },
+    async handler(args, client) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['archiveDir', 'newProjectName', 'managedMediaDir']);
+      return await planRestore({
+        archiveDir: requireString(args, 'archiveDir'),
+        newProjectName: requireString(args, 'newProjectName'),
+        managedMediaDir: requireString(args, 'managedMediaDir'),
+        bridge: client,
+      });
+    },
+  },
+  {
+    name: 'jianying_restore_archive',
+    description: '从归档包幂等恢复或续作一个具有独立身份的新剪映工程（5 阶段并校验无旧路径泄漏）。 / Idempotent resumable 5-stage archive restore.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        archiveDir: s('归档包根目录绝对路径。', { type: 'string', minLength: 1 }),
+        newProjectName: s('目标新工程名称。', { type: 'string', minLength: 1 }),
+        managedMediaDir: s('目标长期托管媒体目录绝对路径。', { type: 'string', minLength: 1 }),
+        requestId: s('可选：幂等/续作请求 ID。', { type: 'string', minLength: 1 }),
+        expectedManifestSha256: s('可选：预期 manifest.json SHA-256。', { type: 'string', minLength: 1 }),
+      },
+      required: ['archiveDir', 'newProjectName', 'managedMediaDir'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['archiveDir', 'newProjectName', 'managedMediaDir', 'requestId', 'expectedManifestSha256']);
+      return await restoreArchiveWorkflow({
+        archiveDir: requireString(args, 'archiveDir'),
+        newProjectName: requireString(args, 'newProjectName'),
+        managedMediaDir: requireString(args, 'managedMediaDir'),
+        requestId: optionalString(args, 'requestId'),
+        expectedManifestSha256: optionalString(args, 'expectedManifestSha256'),
+        bridge: client,
+        runtimeFactory: context.runtimeFactory,
+        runtimeOptions: context.runtimeOptions,
+      });
+    },
+  },
+  {
+    name: 'jianying_compare_archive',
+    description: '语义比较两个归档包（如 V1 与 V2）的片段、字幕、效果与配置差异。 / Semantically compare two archive packages.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        leftArchiveDir: s('左侧归档包绝对路径。', { type: 'string', minLength: 1 }),
+        rightArchiveDir: s('右侧归档包绝对路径。', { type: 'string', minLength: 1 }),
+      },
+      required: ['leftArchiveDir', 'rightArchiveDir'],
+      additionalProperties: false,
+    },
+    async handler(args) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['leftArchiveDir', 'rightArchiveDir']);
+      return compareArchive(requireString(args, 'leftArchiveDir'), requireString(args, 'rightArchiveDir'));
     },
   },
 ];

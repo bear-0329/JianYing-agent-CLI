@@ -9,7 +9,7 @@
     "jianying-mcp": "src/mcp.mjs"
   },
   "scripts": {
-    "test": "node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/material-r3.test.mjs test/transition-r4-a0.test.mjs test/transition-r4.test.mjs test/r5-closeout.test.mjs test/visual-r5.test.mjs test/r6-closeout.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs"
+    "test": "node --test test/draft-xml.test.mjs test/subtitle-r2.test.mjs test/material-r3.test.mjs test/transition-r4-a0.test.mjs test/transition-r4.test.mjs test/r5-closeout.test.mjs test/visual-r5.test.mjs test/r6-closeout.test.mjs test/archive-r6.test.mjs test/blueprint-kit.test.mjs test/draft-runtime.test.mjs test/external-workflow.test.mjs test/mcp.test.mjs"
   },
   "engines": {
     "node": ">=18.17.0"
@@ -30,6 +30,11 @@
     "./color-adjustment": "./src/color-adjustment.mjs",
     "./visual-effects": "./src/visual-effects.mjs",
     "./visual-plan": "./src/visual-plan.mjs",
+    "./archive-plan": "./src/archive-plan.mjs",
+    "./archive-store": "./src/archive-store.mjs",
+    "./archive-verify": "./src/archive-verify.mjs",
+    "./archive-restore": "./src/archive-restore.mjs",
+    "./archive-compare": "./src/archive-compare.mjs",
     "./external-workflow": "./src/external-workflow.mjs",
     "./mcp": "./src/mcp.mjs"
   },

@@ -20,6 +20,12 @@ import {
   planRelink,
   relinkMaterial,
   searchNativeResources,
+  planArchive,
+  createArchive,
+  verifyArchive,
+  planRestore,
+  restoreArchiveWorkflow,
+  compareArchive,
   runDirectEditTask,
   runDirectEditAndExport,
   runDirectCreateEditAndExport,
@@ -275,9 +281,13 @@ async function main() {
     if (!args['new-file']) throw new Error('--new-file is required');
     if (!args['expected-sha256']) throw new Error('--expected-sha256 is required');
     if (!args['expected-state-hash']) throw new Error('--expected-state-hash is required');
+    const baselineManifest = args['baseline-manifest'] !== undefined
+      ? JSON.parse(readFileSync(resolve(String(args['baseline-manifest'])), 'utf8'))
+      : null;
     out = await relinkMaterial({
       projectId: String(args['project-id']),
       ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(baselineManifest ? { baselineManifest } : {}),
       targetSegIds: listArg(args['target-seg-ids']),
       ...(args['old-asset-refs'] !== undefined ? { oldAssetRefs: listArg(args['old-asset-refs']) } : {}),
       newFilePath: resolve(String(args['new-file'])),
@@ -360,6 +370,64 @@ async function main() {
       exportOptions: bridgeExportOptions(args),
       bridge: makeBridge(args),
     });
+  } else if (command === 'plan-archive') {
+    if (!args['project-id'] && !args['draft-dir'] && !args['draft-name']) throw new Error('one of --project-id, --draft-dir, or --draft-name is required');
+    out = await planArchive({
+      ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      ...(args['dest-parent'] !== undefined ? { destParentDir: resolve(String(args['dest-parent'])) } : {}),
+      mode: args.mode ? String(args.mode) : 'deep',
+      skipFfprobe: args['skip-ffprobe'] === true,
+      ...commonEditArgs(args),
+      ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
+    });
+  } else if (command === 'create-archive') {
+    if (!args['dest-parent']) throw new Error('--dest-parent is required');
+    if (!args['expected-state-hash']) throw new Error('--expected-state-hash is required');
+    out = await createArchive({
+      ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      destParentDir: resolve(String(args['dest-parent'])),
+      ...(args['archive-id'] !== undefined ? { archiveId: String(args['archive-id']) } : {}),
+      ...(args['parent-archive-id'] !== undefined ? { parentArchiveId: String(args['parent-archive-id']) } : {}),
+      ...(args['project-name'] !== undefined ? { projectName: String(args['project-name']) } : {}),
+      expectedStateHash: String(args['expected-state-hash']),
+      ...(args['resume-temp-dir'] !== undefined ? { resumeTempDir: resolve(String(args['resume-temp-dir'])) } : {}),
+      skipFfprobe: args['skip-ffprobe'] === true,
+      ...commonEditArgs(args),
+      bridge: makeBridge(args),
+    });
+  } else if (command === 'verify-archive') {
+    if (!args['archive-dir']) throw new Error('--archive-dir is required');
+    out = await verifyArchive(resolve(String(args['archive-dir'])));
+  } else if (command === 'plan-restore') {
+    if (!args['archive-dir']) throw new Error('--archive-dir is required');
+    if (!args['new-project-name']) throw new Error('--new-project-name is required');
+    if (!args['managed-media-dir']) throw new Error('--managed-media-dir is required');
+    out = await planRestore({
+      archiveDir: resolve(String(args['archive-dir'])),
+      newProjectName: String(args['new-project-name']),
+      managedMediaDir: resolve(String(args['managed-media-dir'])),
+      ...(args['drafts-root'] !== undefined ? { draftsRoot: resolve(String(args['drafts-root'])) } : {}),
+    });
+  } else if (command === 'restore-archive') {
+    if (!args['archive-dir']) throw new Error('--archive-dir is required');
+    if (!args['new-project-name']) throw new Error('--new-project-name is required');
+    if (!args['managed-media-dir']) throw new Error('--managed-media-dir is required');
+    out = await restoreArchiveWorkflow({
+      archiveDir: resolve(String(args['archive-dir'])),
+      newProjectName: String(args['new-project-name']),
+      managedMediaDir: resolve(String(args['managed-media-dir'])),
+      ...(args['request-id'] !== undefined ? { requestId: String(args['request-id']) } : {}),
+      ...(args['expected-manifest-sha256'] !== undefined ? { expectedManifestSha256: String(args['expected-manifest-sha256']) } : {}),
+      ...commonEditArgs(args),
+      bridge: makeBridge(args),
+    });
+  } else if (command === 'compare-archive') {
+    if (!args.left || !args.right) throw new Error('--left and --right archive directories are required');
+    out = compareArchive(resolve(String(args.left)), resolve(String(args.right)));
   } else if (command === 'run-create-export') {
     if (!args.name) throw new Error('--name is required');
     if (!args.directory) throw new Error('--directory is required');

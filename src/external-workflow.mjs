@@ -21,6 +21,11 @@ import { validateNativeSearchArgs, validatePlatformResourceId } from './native-c
 import { TRANSITION_OPERATION_TYPES, planTransitionOperations, resolveRequestExpectedStateHash } from './transition-plan.mjs';
 import { VISUAL_OPERATION_TYPES, planVisualOperations } from './visual-plan.mjs';
 import { validateAdjustPatch, validateAdjustFieldList } from './color-adjustment.mjs';
+import { inspectDraftTimelines, buildArchivePlan } from './archive-plan.mjs';
+import { createArchiveFromSnapshot } from './archive-store.mjs';
+import { verifyArchive } from './archive-verify.mjs';
+import { planRestore, restoreArchive } from './archive-restore.mjs';
+import { compareArchive } from './archive-compare.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
 export const MAX_OPERATIONS = 200;
@@ -1311,4 +1316,110 @@ export async function bindNativeResource({
     if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
     if (scratchDir) { try { rmSync(scratchDir, { recursive: true, force: true }); } catch { /* best effort */ } }
   }
+}
+
+// ---------------------------------------------------------------------------
+// R6 Workflows: Project Archive, Verify, Restore, Compare
+// ---------------------------------------------------------------------------
+
+/** Read-only R6-A archive dependency scan, timeline inventory, and space budget. */
+export async function planArchive({
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  destParentDir = null,
+  mode = 'deep',
+  skipFfprobe = false,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  const dir = await resolveReadOnlyDraftDir({ projectId, draftDir, draftName, draftsRoot, bridge });
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({ ...runtimeOptions, ...(workspaceDir ? { workspaceDir } : {}) });
+  try {
+    if (runtime.start) await runtime.start();
+    await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+    const parsed = runtime.inspect({ projectId });
+    const inventory = runtime.inspectMaterials({ projectId });
+    const hashBefore = parsed.state?.stateHash ?? null;
+    const plan = await buildArchivePlan({ parsed, inventory, draftDir: dir, projectId, destParentDir, mode, skipFfprobe });
+    const hashAfter = runtime.inspect({ projectId }).state?.stateHash ?? null;
+    if (hashBefore && hashAfter && hashBefore !== hashAfter) {
+      throw fail('DRAFT_STATE_STALE', `Source draft changed during planArchive (${hashBefore} -> ${hashAfter})`);
+    }
+    return plan;
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+  }
+}
+
+/** R6-B atomic, verifiable directory archive creation (requires closed source draft). */
+export async function createArchive({
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  destParentDir,
+  archiveId = null,
+  parentArchiveId = null,
+  projectName = null,
+  expectedStateHash,
+  resumeTempDir = null,
+  skipFfprobe = false,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+  faultInject = null,
+} = {}) {
+  const bridgeClient = bridge || null;
+  if (projectId && bridgeClient && typeof bridgeClient.getEditorState === 'function') {
+    const st = await bridgeClient.getEditorState();
+    if (st?.ready && st.projectId === projectId) {
+      throw fail('DRAFT_IS_OPEN_IN_EDITOR', `Draft ${projectId} is currently open in JianYing; close or switch away before archiving`);
+    }
+  }
+  const dir = await resolveReadOnlyDraftDir({ projectId, draftDir, draftName, draftsRoot, bridge: bridgeClient });
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({ ...runtimeOptions, ...(workspaceDir ? { workspaceDir } : {}) });
+  try {
+    if (runtime.start) await runtime.start();
+    await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+    const parsed = runtime.inspect({ projectId });
+    const inventory = runtime.inspectMaterials({ projectId });
+    const plan = await buildArchivePlan({ parsed, inventory, draftDir: dir, projectId, destParentDir, mode: 'deep', skipFfprobe });
+    return await createArchiveFromSnapshot({
+      plan,
+      parsed,
+      inventory,
+      destParentDir,
+      archiveId,
+      parentArchiveId,
+      projectName: projectName || draftName || null,
+      expectedStateHash,
+      resumeTempDir,
+      readSourceStateHash: () => runtime.inspect({ projectId }).state?.stateHash ?? null,
+      faultInject,
+    });
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+  }
+}
+
+export {
+  inspectDraftTimelines,
+  verifyArchive,
+  planRestore,
+  compareArchive,
+};
+
+/** R6-C/D wrapper for restoreArchive wiring default draftDir resolver. */
+export async function restoreArchiveWorkflow(options = {}) {
+  return restoreArchive({
+    ...options,
+    resolveDraftDirFn: options.resolveDraftDirFn || (({ projectId, bridge, draftsRoot }) => resolveDraftDirectory({ projectId, bridge, draftsRoot: draftsRoot ?? defaultDraftsRoot() })),
+  });
 }

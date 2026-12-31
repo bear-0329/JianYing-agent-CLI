@@ -431,7 +431,7 @@ test('R4 MCP: still 11 tools, 15 operation schemas, and dryRun forwards transiti
   const handle = createMcpHandler({ client, runtimeFactory, workflowOptions: { draftsRoot: root } });
   try {
     const listed = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
-    assert.equal(listed.result.tools.length, 11);
+    assert.equal(listed.result.tools.length, 17);
     const editTool = listed.result.tools.find((t) => t.name === 'jianying_edit_task');
     assert.equal(editTool.inputSchema.properties.operations.items.oneOf.length, 24);
     const opTypes = editTool.inputSchema.properties.operations.items.oneOf.map((s) => s.properties.type.const);
