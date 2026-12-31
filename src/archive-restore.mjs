@@ -315,7 +315,20 @@ export async function restoreArchive({
         ops.push({ type: 'set_canvas', width: spec.canvas.width, height: spec.canvas.height });
       }
       const mainSegs = (spec.segments || []).filter((s) => s.container === 'main').sort((a, b) => a.order - b.order);
-      for (const s of mainSegs) {
+      let startIdx = 0;
+      if (mainSegs.length > 0 && mainSegs[0].type === 'video' && (curInsp.segments || []).length === 0 && typeof rt.addVideo === 'function') {
+        const s0 = mainSegs[0];
+        const mp0 = managedBySha[s0.mediaSha256]?.managedPath;
+        if (!mp0) throw fail('RESTORE_MEDIA_MISSING', `Managed media missing for main segment ${s0.sourceSegId} (${s0.mediaSha256})`);
+        await rt.addVideo({
+          path: mp0,
+          ...(s0.materialStartMs > 0 ? { materialStartMs: s0.materialStartMs } : {}),
+          ...(s0.durationMs ? { durationMs: s0.durationMs } : {}),
+        });
+        startIdx = 1;
+      }
+      for (let i = startIdx; i < mainSegs.length; i++) {
+        const s = mainSegs[i];
         const mp = managedBySha[s.mediaSha256]?.managedPath;
         if (!mp) throw fail('RESTORE_MEDIA_MISSING', `Managed media missing for main segment ${s.sourceSegId} (${s.mediaSha256})`);
         if (s.type === 'video') {
@@ -352,6 +365,7 @@ export async function restoreArchive({
       const multiTexts = (spec.segments || []).filter((s) => s.container === 'multi' && s.type === 'text');
       for (const t of multiTexts) {
         const sub0 = t.subs?.[0] || {};
+        const tr = t.transform || {};
         ops.push({
           type: 'add_text',
           text: t.text ?? '',
@@ -360,6 +374,10 @@ export async function restoreArchive({
           ...(sub0.size ? { size: sub0.size } : {}),
           ...(sub0.color ? { color: sub0.color } : {}),
           ...(sub0.bold !== null && sub0.bold !== undefined ? { bold: Boolean(sub0.bold) } : {}),
+          ...(typeof tr.x === 'number' ? { x: tr.x } : {}),
+          ...(typeof tr.y === 'number' ? { y: tr.y } : {}),
+          ...(typeof tr.scale === 'number' ? { scale: tr.scale } : {}),
+          ...(typeof tr.rotation === 'number' ? { rotation: tr.rotation } : {}),
         });
       }
       // Execute base ops in batches of <= 20 to avoid overwhelming native command runner
@@ -371,9 +389,16 @@ export async function restoreArchive({
       const subSegs = (spec.segments || []).filter((s) => s.type === 'subtitle').sort((a, b) => (a.startMs ?? 0) - (b.startMs ?? 0));
       if (subSegs.length > 0) {
         const hSub = rt.inspect({ projectId: journal.targetProjectId }).state.stateHash;
+        const firstSub = subSegs[0]?.subs?.[0] || subSegs[0]?.style || null;
+        const subStyle = firstSub ? {
+          ...(typeof firstSub.size === 'number' ? { size: firstSub.size } : {}),
+          ...(typeof firstSub.color === 'string' && firstSub.color ? { color: firstSub.color } : {}),
+          ...(typeof firstSub.bold === 'boolean' ? { bold: firstSub.bold } : {}),
+        } : null;
         await rt.applyBatch([{
           type: 'import_subtitles',
           cues: subSegs.map((s) => ({ startMs: s.startMs, endMs: s.endMs, text: s.text ?? '' })),
+          ...(subStyle && Object.keys(subStyle).length > 0 ? { style: subStyle } : {}),
           allowOverlap: true,
           expectedStateHash: hSub,
         }]);
