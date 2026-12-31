@@ -102,13 +102,79 @@ function durationNearlyEqual(a, b) {
  *   - idempotent no-ops (0 apply / 0 write if whole batch is noop)
  *   - deduplicated requiredResources by (resourceType, platformResourceId)
  */
-export function planTransitionOperations(parsed, ops = []) {
+/**
+ * R5-0.1: Enforce request-level expectedStateHash consistency.
+ * - Rejects empty/non-string hashes (INVALID_OPERATIONS)
+ * - Rejects conflicting distinct hashes within one batch (DRAFT_STATE_HASH_CONFLICT)
+ * - When `required` is true, rejects missing hash (DRAFT_STATE_HASH_REQUIRED)
+ * - When `parsedStateHash` is given, rejects stale/manifest hashes (DRAFT_STATE_STALE)
+ */
+export function resolveRequestExpectedStateHash(ops = [], {
+  required = false,
+  parsedStateHash = null,
+  stage = 'preflight',
+} = {}) {
+  if (!Array.isArray(ops)) {
+    throw fail('INVALID_OPERATIONS', 'operations must be an array');
+  }
+  const provided = [];
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    if (!op || typeof op !== 'object') continue;
+    if (op.expectedStateHash === undefined) continue;
+    if (typeof op.expectedStateHash !== 'string' || !op.expectedStateHash.trim()) {
+      throw fail('INVALID_OPERATIONS', `operations[${i}].expectedStateHash must be a non-empty string`, { stage, opIndex: i });
+    }
+    provided.push(op.expectedStateHash.trim());
+  }
+  const uniqueHashes = [...new Set(provided)];
+  if (uniqueHashes.length > 1) {
+    throw fail('DRAFT_STATE_HASH_CONFLICT', `Conflicting expectedStateHash values in one batch (${uniqueHashes.join(', ')}); all operations in a request must share one draft version`, {
+      stage,
+      providedHashes: uniqueHashes,
+    });
+  }
+  if (uniqueHashes.length === 0) {
+    if (required) {
+      throw fail('DRAFT_STATE_HASH_REQUIRED', 'expectedStateHash is required for existing-draft transition/visual edits; inspect the draft first and pass the returned canonical stateHash', {
+        stage,
+        ...(parsedStateHash ? { actualDraftInfoHash: parsedStateHash } : {}),
+      });
+    }
+    return undefined;
+  }
+  const reqHash = uniqueHashes[0];
+  if (parsedStateHash !== null) {
+    if (!parsedStateHash) {
+      throw fail('DRAFT_STATE_UNVERIFIABLE', 'Cannot verify expectedStateHash because canonical draft_info.json hash is unavailable', { stage });
+    }
+    if (reqHash !== parsedStateHash) {
+      const looksLikeManifest = /^[0-9a-f]{32}$/i.test(reqHash) && /^[0-9a-f]{64}$/i.test(parsedStateHash);
+      throw fail('DRAFT_STATE_STALE', looksLikeManifest
+        ? `expectedStateHash "${reqHash}" looks like a selection manifest, not canonical draft_info.json SHA-256 (actual=${parsedStateHash})`
+        : `Draft state changed since last read (expected ${reqHash}, actual draftInfoHash=${parsedStateHash})`, {
+        stage,
+        expectedStateHash: reqHash,
+        actualDraftInfoHash: parsedStateHash,
+      });
+    }
+  }
+  return reqHash;
+}
+
+export function planTransitionOperations(parsed, ops = [], { requireStateHash = false } = {}) {
   if (!parsed || !Array.isArray(parsed.segments)) {
     throw fail('DRAFT_XML_INVALID', 'Parsed draft is required to plan transition operations');
   }
   if (!Array.isArray(ops)) {
     throw fail('INVALID_OPERATIONS', 'Transition operations must be an array');
   }
+  const requestStateHash = resolveRequestExpectedStateHash(ops, {
+    required: requireStateHash,
+    parsedStateHash: parsed.state?.verifiable ? (parsed.state?.stateHash ?? null) : null,
+    stage: 'preflight',
+  });
+  const missingStateHash = ops.length > 0 && requestStateHash === undefined;
 
   // Track simulated transition state per main-track leftSegId.
   const mainSegs = parsed.segments.filter((s) => s.container === 'main').sort((a, b) => a.order - b.order);
@@ -393,7 +459,11 @@ export function planTransitionOperations(parsed, ops = []) {
   return {
     valid: true,
     dryRun: true,
+    executable: !missingStateHash,
+    missingStateHash,
+    ...(missingStateHash ? { blockedReason: 'expectedStateHash is required for commit' } : {}),
     stateHash: parsed.state?.stateHash ?? null,
+    expectedStateHash: requestStateHash ?? null,
     noop: !hasMutatingOp,
     requiredResources,
     steps,

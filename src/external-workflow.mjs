@@ -18,7 +18,7 @@ import { normalizeSubtitleCues, serializeSrt } from './subtitle-srt.mjs';
 import { validateSubtitleStyle, planSubtitleOperations } from './subtitle-xml.mjs';
 import { auditMaterials as auditMaterialsCore, planRelink as planRelinkCore } from './material-audit.mjs';
 import { validateNativeSearchArgs, validatePlatformResourceId } from './native-catalog.mjs';
-import { TRANSITION_OPERATION_TYPES, planTransitionOperations } from './transition-plan.mjs';
+import { TRANSITION_OPERATION_TYPES, planTransitionOperations, resolveRequestExpectedStateHash } from './transition-plan.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
 export const MAX_OPERATIONS = 200;
@@ -484,20 +484,12 @@ export async function editDraftDirect({
     }
     if ((updateOps.length > 0 || subtitleOps.length > 0 || transitionOps.length > 0) && typeof runtime.inspect === 'function') {
       const initialParsed = runtime.inspect({ projectId });
-      for (const op of ops) {
-        if (op.expectedStateHash !== undefined) {
-          if (!initialParsed.state?.verifiable || !initialParsed.state?.stateHash) {
-            throw fail('DRAFT_STATE_UNVERIFIABLE', 'Cannot verify expectedStateHash because canonical draft_info.json hash is unavailable', { stage: 'preflight' });
-          }
-          if (op.expectedStateHash !== initialParsed.state.stateHash) {
-            throw fail('DRAFT_STATE_STALE', `Draft state changed since last read (expected ${op.expectedStateHash}, actual draftInfoHash=${initialParsed.state.stateHash})`, {
-              stage: 'preflight',
-              expectedStateHash: op.expectedStateHash,
-              actualDraftInfoHash: initialParsed.state.stateHash,
-            });
-          }
-        }
-      }
+      // R5-0.1: Enforce single request-level expectedStateHash (required for transition ops).
+      const reqHash = resolveRequestExpectedStateHash(ops, {
+        required: transitionOps.length > 0,
+        parsedStateHash: initialParsed.state?.verifiable ? (initialParsed.state?.stateHash ?? null) : null,
+        stage: 'preflight',
+      });
       for (const upd of updateOps) {
         resolvePlainTextTarget(initialParsed, { target: upd.target, expectedText: upd.expectedText });
       }
@@ -505,7 +497,8 @@ export async function editDraftDirect({
         planSubtitleOperations(initialParsed, subtitleOps);
       }
       if (transitionOps.length > 0) {
-        planTransitionOperations(initialParsed, transitionOps);
+        const normalizedTr = transitionOps.map((o) => ({ ...o, expectedStateHash: reqHash }));
+        planTransitionOperations(initialParsed, normalizedTr, { requireStateHash: true });
       }
     }
 
@@ -814,10 +807,19 @@ export async function preflightDraftOperations({
     const subtitleOps = ops.filter((o) => SUBTITLE_OPERATION_TYPES.has(o.type));
     const subtitlePlan = subtitleOps.length ? planSubtitleOperations(parsed, subtitleOps, { fps }) : null;
     const transitionOps = ops.filter((o) => TRANSITION_OPERATION_TYPES.has(o.type));
-    const transitionPlan = transitionOps.length ? planTransitionOperations(parsed, transitionOps) : null;
+    const reqHash = resolveRequestExpectedStateHash(ops, {
+      required: false,
+      parsedStateHash: parsed.state?.verifiable ? (parsed.state?.stateHash ?? null) : null,
+      stage: 'preflight',
+    });
+    const transitionPlan = transitionOps.length ? planTransitionOperations(parsed, transitionOps, { requireStateHash: false }) : null;
+    const missingStateHash = Boolean(transitionOps.length > 0 && reqHash === undefined);
     return {
       ok: true,
       dryRun: true,
+      executable: !missingStateHash,
+      missingStateHash,
+      ...(missingStateHash ? { blockedReason: 'expectedStateHash is required for commit' } : {}),
       projectId,
       draftDir: dir,
       stateHash: parsed.state?.stateHash ?? null,

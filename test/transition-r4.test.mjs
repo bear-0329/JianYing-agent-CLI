@@ -322,7 +322,7 @@ test('R4 fault injection: bind fail, concurrent stale before_apply/before_write,
       const { client, calls } = makeFakeRuntime(fix, {
         onBind: () => ({ ok: true, envelope: { err_code: -100714, err_msg: 'bind fail' } }),
       });
-      await assert.rejects(() => client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500 }), (e) => e.code === 'NATIVE_RESOURCE_BIND_FAILED');
+      await assert.rejects(() => client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500, expectedStateHash: h0 }), (e) => e.code === 'NATIVE_RESOURCE_BIND_FAILED');
       assert.equal(calls.filter((c) => c.op === 'applyBlueprintTarget' || c.op === 'writeFile').length, 0);
       assert.equal(sha256(fix.draftInfoPath), h0);
     } finally { rmSync(fix.root, { recursive: true, force: true }); }
@@ -366,10 +366,11 @@ test('R4 fault injection: bind fail, concurrent stale before_apply/before_write,
   {
     const fix = setupRuntimeFixture({ xml: makeThreeClipDraftXml(), idMap: THREE_ID_MAP, resourceMap: baseRes });
     try {
+      const h0 = sha256(fix.draftInfoPath);
       const { client, calls } = makeFakeRuntime(fix, {
         onApply: () => ({ ok: false, envelope: { err_code: -1, err_msg: 'apply boom' } }),
       });
-      await assert.rejects(() => client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500 }), (e) => e.code === 'DRAFT_APPLY_FAILED');
+      await assert.rejects(() => client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500, expectedStateHash: h0 }), (e) => e.code === 'DRAFT_APPLY_FAILED');
       assert.equal(calls.filter((c) => c.op === 'writeFile').length, 0);
     } finally { rmSync(fix.root, { recursive: true, force: true }); }
   }
@@ -378,6 +379,7 @@ test('R4 fault injection: bind fail, concurrent stale before_apply/before_write,
   {
     const fix = setupRuntimeFixture({ xml: makeThreeClipDraftXml(), idMap: THREE_ID_MAP, resourceMap: baseRes });
     try {
+      const h0 = sha256(fix.draftInfoPath);
       const { client } = makeFakeRuntime(fix, {
         onWriteFile: () => {
           const err = new Error('socket timeout');
@@ -386,7 +388,7 @@ test('R4 fault injection: bind fail, concurrent stale before_apply/before_write,
         },
       });
       await assert.rejects(
-        () => client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500 }),
+        () => client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500, expectedStateHash: h0 }),
         (e) => e.code === 'DRAFT_RUNTIME_TIMEOUT' && e.persisted === 'unknown',
       );
     } finally { rmSync(fix.root, { recursive: true, force: true }); }
@@ -396,10 +398,11 @@ test('R4 fault injection: bind fail, concurrent stale before_apply/before_write,
   {
     const fix = setupRuntimeFixture({ xml: makeThreeClipDraftXml(), idMap: THREE_ID_MAP, resourceMap: baseRes, mirror: true });
     try {
+      const h0 = sha256(fix.draftInfoPath);
       const { client } = makeFakeRuntime(fix, {
         mirrorWriter: () => { throw new Error('EACCES mock mirror failure'); },
       });
-      const res = await client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500 });
+      const res = await client.addTransition({ leftSegId: 'SEG-1', rightSegId: 'SEG-2', platformResourceId: DIEHUA_ID, durationMs: 500, expectedStateHash: h0 });
       assert.equal(res.commitStats.persisted, true);
       assert.equal(res.commitStats.mirrorStatus, 'failed');
       assert.equal(res.warnings[0].code, 'DRAFT_ROOT_MIRROR_FAILED');

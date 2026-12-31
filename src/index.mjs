@@ -90,6 +90,7 @@ export {
 export {
   TRANSITION_OPERATION_TYPES,
   planTransitionOperations,
+  resolveRequestExpectedStateHash,
 } from './transition-plan.mjs';
 export {
   inspectDraft,

@@ -56,6 +56,7 @@ import {
 import {
   TRANSITION_OPERATION_TYPES,
   planTransitionOperations,
+  resolveRequestExpectedStateHash,
 } from './transition-plan.mjs';
 
 function fail(code, message, extra = {}) {
@@ -1317,10 +1318,21 @@ export class DraftRuntimeClient {
     ].includes(o.type));
     const subtitlePlan = subtitleOps.length ? planSubtitleOperations(parsed, subtitleOps, { fps }) : null;
     const transitionOps = ops.filter((o) => TRANSITION_OPERATION_TYPES.has(o.type));
-    const transitionPlan = transitionOps.length ? planTransitionOperations(parsed, transitionOps) : null;
+    const reqHash = resolveRequestExpectedStateHash(ops, {
+      required: false,
+      parsedStateHash: parsed.state?.verifiable ? (parsed.state?.stateHash ?? null) : null,
+      stage: 'preflight',
+    });
+    const transitionPlan = transitionOps.length
+      ? planTransitionOperations(parsed, transitionOps, { requireStateHash: false })
+      : null;
+    const missingStateHash = Boolean(transitionOps.length > 0 && reqHash === undefined);
     return {
       ok: true,
       dryRun: true,
+      executable: !missingStateHash,
+      missingStateHash,
+      ...(missingStateHash ? { blockedReason: 'expectedStateHash is required for commit' } : {}),
       projectId,
       draftDir: session.draftDir,
       stateHash: parsed.state.stateHash,
@@ -1651,12 +1663,20 @@ export class DraftRuntimeClient {
 
       // Phase 1: full pre-validation before any resource import or disk write.
       trace.stage = 'precheck';
+      // R5-0.1: validate request-level expectedStateHash BEFORE per-op loop so
+      // conflicting hashes always report DRAFT_STATE_HASH_CONFLICT cleanly.
+      const hasTransitionOp = ops.some((o) => o && TRANSITION_OPERATION_TYPES.has(o.type));
+      const requestHash = resolveRequestExpectedStateHash(ops, {
+        required: hasTransitionOp,
+        parsedStateHash: draftInfoHash,
+        stage: 'precheck',
+      });
       const mediaPaths = [];
       let workingXml = baseXml;
       const preResolvedUpdates = new Map();
       const subtitleOpsWithIndex = [];
       const transitionOpsWithIndex = [];
-      let batchExpectedStateHash;
+      let batchExpectedStateHash = requestHash;
       let hasMutatingOp = false;
 
       for (let i = 0; i < ops.length; i++) {
@@ -1760,7 +1780,11 @@ export class DraftRuntimeClient {
       const transitionPlanByIndex = new Map();
       let transitionPlan = null;
       if (transitionOpsWithIndex.length > 0) {
-        transitionPlan = planTransitionOperations(parsedBefore, transitionOpsWithIndex.map((x) => x.op));
+        const normalizedTrOps = transitionOpsWithIndex.map((x) => ({
+          ...x.op,
+          expectedStateHash: batchExpectedStateHash,
+        }));
+        transitionPlan = planTransitionOperations(parsedBefore, normalizedTrOps, { requireStateHash: true });
         for (let k = 0; k < transitionOpsWithIndex.length; k++) {
           const step = transitionPlan.steps[k];
           transitionPlanByIndex.set(transitionOpsWithIndex[k].index, step);
@@ -2076,6 +2100,8 @@ export class DraftRuntimeClient {
           } else if (tp.action === 'add') {
             const assetRef = boundTransitionRefById.get(tp.platformResourceId);
             const transitionXmlId = `ext-tr-${randomUUID().slice(0, 8)}`;
+            const beforeLeft = parsedBefore.segments.find((s) => s.segId === tp.leftSegId);
+            const beforeRight = parsedBefore.segments.find((s) => s.segId === tp.rightSegId);
             transitionMutations.push({
               action: 'add',
               leftXmlId: tp.leftXmlId,
@@ -2089,9 +2115,13 @@ export class DraftRuntimeClient {
               leftSegId: tp.leftSegId,
               leftXmlId: tp.leftXmlId,
               rightSegId: tp.rightSegId,
+              beforeLeft: beforeLeft ? { container: beforeLeft.container, type: beforeLeft.type, assetPath: beforeLeft.assetPath, materialStartMs: beforeLeft.materialStartMs, durationMs: beforeLeft.durationMs, startMs: beforeLeft.startMs, endMs: beforeLeft.endMs, order: beforeLeft.order } : null,
+              beforeRight: beforeRight ? { container: beforeRight.container, type: beforeRight.type, assetPath: beforeRight.assetPath, materialStartMs: beforeRight.materialStartMs, durationMs: beforeRight.durationMs, startMs: beforeRight.startMs, endMs: beforeRight.endMs, order: beforeRight.order } : null,
+              cutTimeMs: beforeLeft?.endMs ?? null,
               assetRef,
               platformResourceId: tp.platformResourceId,
               requestedDurationMs: tp.requestedDurationMs,
+              fps: Number.isFinite(op.fps) && op.fps > 0 ? op.fps : 30,
             });
             opResults.push({
               type: op.type,
@@ -2106,6 +2136,8 @@ export class DraftRuntimeClient {
             });
           } else if (tp.action === 'update') {
             const assetRef = tp.resourceChanged ? boundTransitionRefById.get(tp.platformResourceId) : undefined;
+            const beforeLeft = parsedBefore.segments.find((s) => s.segId === tp.leftSegId);
+            const beforeRight = parsedBefore.segments.find((s) => s.segId === tp.rightSegId);
             transitionMutations.push({
               action: 'update',
               leftXmlId: tp.leftXmlId,
@@ -2118,9 +2150,13 @@ export class DraftRuntimeClient {
               leftSegId: tp.leftSegId,
               leftXmlId: tp.leftXmlId,
               rightSegId: tp.rightSegId,
+              beforeLeft: beforeLeft ? { container: beforeLeft.container, type: beforeLeft.type, assetPath: beforeLeft.assetPath, materialStartMs: beforeLeft.materialStartMs, durationMs: beforeLeft.durationMs, startMs: beforeLeft.startMs, endMs: beforeLeft.endMs, order: beforeLeft.order } : null,
+              beforeRight: beforeRight ? { container: beforeRight.container, type: beforeRight.type, assetPath: beforeRight.assetPath, materialStartMs: beforeRight.materialStartMs, durationMs: beforeRight.durationMs, startMs: beforeRight.startMs, endMs: beforeRight.endMs, order: beforeRight.order } : null,
+              cutTimeMs: beforeLeft?.endMs ?? null,
               ...(assetRef !== undefined ? { assetRef } : {}),
               platformResourceId: tp.platformResourceId,
               requestedDurationMs: tp.requestedDurationMs,
+              fps: Number.isFinite(op.fps) && op.fps > 0 ? op.fps : 30,
             });
             opResults.push({
               type: op.type,
@@ -2136,6 +2172,8 @@ export class DraftRuntimeClient {
               boundResourceCount: boundTransitionStats.length,
             });
           } else if (tp.action === 'remove') {
+            const beforeLeft = parsedBefore.segments.find((s) => s.segId === tp.leftSegId);
+            const beforeRight = parsedBefore.segments.find((s) => s.segId === tp.rightSegId);
             transitionMutations.push({
               action: 'remove',
               leftXmlId: tp.leftXmlId,
@@ -2146,6 +2184,9 @@ export class DraftRuntimeClient {
               leftSegId: tp.leftSegId,
               leftXmlId: tp.leftXmlId,
               rightSegId: tp.rightSegId,
+              beforeLeft: beforeLeft ? { container: beforeLeft.container, type: beforeLeft.type, assetPath: beforeLeft.assetPath, materialStartMs: beforeLeft.materialStartMs, durationMs: beforeLeft.durationMs, startMs: beforeLeft.startMs, endMs: beforeLeft.endMs, order: beforeLeft.order } : null,
+              beforeRight: beforeRight ? { container: beforeRight.container, type: beforeRight.type, assetPath: beforeRight.assetPath, materialStartMs: beforeRight.materialStartMs, durationMs: beforeRight.durationMs, startMs: beforeRight.startMs, endMs: beforeRight.endMs, order: beforeRight.order } : null,
+              cutTimeMs: beforeLeft?.endMs ?? null,
             });
             opResults.push({
               type: op.type,
@@ -2218,51 +2259,131 @@ export class DraftRuntimeClient {
       if (needsStructuredReadback) {
         const readbackParsed = this.inspect();
         readbackStateHash = readbackParsed.state?.stateHash ?? null;
-        for (const expTr of expectedTransitions) {
-          let seg = readbackParsed.segments.find((s) => s.segId === expTr.leftSegId) || null;
-          let segIdReassigned = false;
-          if (!seg) {
-            const byXml = readbackParsed.segments.filter((s) => s.xmlId === expTr.leftXmlId);
-            if (byXml.length === 1 && byXml[0].type === 'video') {
-              seg = byXml[0];
-              segIdReassigned = Boolean(seg.segId && seg.segId !== expTr.leftSegId);
-            } else {
-              throw fail('DRAFT_READBACK_MISMATCH', `Transition left segment ${expTr.leftSegId} (xmlId=${expTr.leftXmlId}) not found after apply`, { expTr });
+        const postCommitStats = this._snapshotCommitStats(trace);
+        const failReadback = (message, extra = {}) => fail('DRAFT_READBACK_MISMATCH', message, {
+          stage: 'post_commit_readback',
+          persisted: true,
+          commitStats: postCommitStats,
+          recoveryHint: 'Draft was already persisted to disk; re-inspect before retrying and do NOT auto-replay.',
+          ...extra,
+        });
+        const resolveSegmentIdentity = (targetSegId, beforeFp, role) => {
+          const exact = readbackParsed.segments.filter((s) => s.segId === targetSegId);
+          if (exact.length === 1) {
+            const seg = exact[0];
+            if (beforeFp && (
+              seg.container !== beforeFp.container
+              || seg.type !== beforeFp.type
+              || (beforeFp.assetPath && seg.assetPath && seg.assetPath !== beforeFp.assetPath)
+              || (beforeFp.materialStartMs !== null && seg.materialStartMs !== beforeFp.materialStartMs)
+            )) {
+              throw failReadback(`Transition ${role} segment "${targetSegId}" changed identity/material after apply`, { role, targetSegId, beforeFp });
             }
+            return { seg, reassigned: false };
           }
+          if (exact.length > 1) {
+            throw failReadback(`Transition ${role} segment "${targetSegId}" duplicated on readback (${exact.length})`, { role, targetSegId });
+          }
+          // R5-0.2: NEVER fall back to bare xmlId when segId disappeared.
+          // Only accept unique composite fingerprint match (material + source range + timing + order).
+          if (!beforeFp) {
+            throw failReadback(`Transition ${role} segment "${targetSegId}" disappeared and has no composite fingerprint`, { role, targetSegId });
+          }
+          const byFp = readbackParsed.segments.filter((s) => (
+            s.container === beforeFp.container
+            && s.type === beforeFp.type
+            && s.assetPath === beforeFp.assetPath
+            && s.materialStartMs === beforeFp.materialStartMs
+            && s.durationMs === beforeFp.durationMs
+            && s.startMs === beforeFp.startMs
+            && s.endMs === beforeFp.endMs
+            && s.order === beforeFp.order
+          ));
+          if (byFp.length !== 1) {
+            throw failReadback(`Transition ${role} segment "${targetSegId}" could not be uniquely re-identified after apply (composite matches=${byFp.length})`, {
+              role, targetSegId, beforeFp, matchCount: byFp.length,
+            });
+          }
+          return { seg: byFp[0], reassigned: Boolean(byFp[0].segId && byFp[0].segId !== targetSegId) };
+        };
+        const afterMain = readbackParsed.segments.filter((s) => s.container === 'main').sort((a, b) => a.order - b.order);
+        const afterResMap = this._readWorkspaceMaps(session).resourceMap;
+        for (const expTr of expectedTransitions) {
+          const { seg: leftSeg, reassigned: leftReassigned } = resolveSegmentIdentity(expTr.leftSegId, expTr.beforeLeft, 'leftSegId');
+          const { seg: rightSeg, reassigned: rightReassigned } = resolveSegmentIdentity(expTr.rightSegId, expTr.beforeRight, 'rightSegId');
+          const leftIdx = afterMain.findIndex((s) => s.segId === leftSeg.segId && s.xmlId === leftSeg.xmlId);
+          const rightIdx = afterMain.findIndex((s) => s.segId === rightSeg.segId && s.xmlId === rightSeg.xmlId);
+          if (leftIdx < 0 || rightIdx < 0 || rightIdx !== leftIdx + 1) {
+            throw failReadback(`Transition cutpoint (${expTr.leftSegId}->${expTr.rightSegId}) order/adjacency broken on readback (leftIdx=${leftIdx}, rightIdx=${rightIdx})`, { expTr });
+          }
+          if (leftSeg.endMs === null || rightSeg.startMs === null || leftSeg.endMs !== rightSeg.startMs) {
+            throw failReadback(`Transition cutpoint temporal adjacency broken on readback (${leftSeg.endMs} !== ${rightSeg.startMs})`, { expTr });
+          }
+          if (expTr.cutTimeMs !== null && Math.abs(leftSeg.endMs - expTr.cutTimeMs) > 2) {
+            throw failReadback(`Transition cutpoint time shifted unexpectedly (${expTr.cutTimeMs} -> ${leftSeg.endMs})`, { expTr });
+          }
+
           const targetRes = opResults[expTr.opResultIndex];
           if (expTr.action === 'remove') {
-            if (seg.transition) {
-              throw fail('DRAFT_READBACK_MISMATCH', `Removed transition on segment ${expTr.leftSegId} is still present on readback`, { expTr, transition: seg.transition });
+            if (leftSeg.transition) {
+              throw failReadback(`Removed transition on segment ${expTr.leftSegId} is still present on readback`, { expTr, transition: leftSeg.transition });
             }
             targetRes.removed = true;
             targetRes.oldSegId = expTr.leftSegId;
-            targetRes.newSegId = seg.segId;
-            targetRes.segIdReassigned = segIdReassigned;
+            targetRes.newSegId = leftSeg.segId;
+            targetRes.rightSegId = rightSeg.segId;
+            targetRes.segIdReassigned = leftReassigned || rightReassigned;
+            targetRes.cutpointVerified = true;
             targetRes.stateHashAfter = readbackStateHash;
           } else {
-            if (!seg.transition) {
-              throw fail('DRAFT_READBACK_MISMATCH', `Transition (${expTr.action}) on segment ${expTr.leftSegId} is missing on readback`, { expTr });
+            if (!leftSeg.transition) {
+              throw failReadback(`Transition (${expTr.action}) on segment ${expTr.leftSegId} is missing on readback`, { expTr });
             }
-            const actualDurationMs = seg.transition.durationMs;
-            if (actualDurationMs === null || Math.abs(actualDurationMs - expTr.requestedDurationMs) > 40) {
-              throw fail('DRAFT_READBACK_MISMATCH', `Transition duration mismatch on segment ${expTr.leftSegId}: requested ${expTr.requestedDurationMs}ms, got ${actualDurationMs}ms`, {
-                expTr, actualDurationMs,
+            const realRef = leftSeg.transition.assetRef;
+            const resEntries = Array.isArray(afterResMap) ? afterResMap.filter((e) => e && e.asset_id === realRef) : [];
+            if (resEntries.length !== 1) {
+              throw failReadback(`Transition resource_map.json mapping missing or ambiguous for ref "${realRef}" (found ${resEntries.length})`, { expTr, realRef });
+            }
+            const resEntry = resEntries[0];
+            if (resEntry.type !== 'transition') {
+              throw failReadback(`Transition resource_map.json entry "${realRef}" has wrong type "${resEntry.type}"`, { expTr, realRef, actualType: resEntry.type });
+            }
+            // R5-0.2: NEVER backfill platformResourceId from expected value.
+            const realPlatformId = (typeof resEntry.resource_id === 'string' && resEntry.resource_id.trim())
+              ? resEntry.resource_id.trim()
+              : (typeof resEntry.lyra_resource === 'string' && resEntry.lyra_resource.startsWith('vimo://')
+                ? resEntry.lyra_resource.slice('vimo://'.length).trim()
+                : null);
+            if (!realPlatformId) {
+              throw failReadback(`Transition resource_map.json entry "${realRef}" is missing real platform resource_id/lyra_resource`, { expTr, realRef });
+            }
+            if (expTr.platformResourceId && realPlatformId !== expTr.platformResourceId) {
+              throw failReadback(`Transition platformResourceId mismatch on segment ${expTr.leftSegId}: expected ${expTr.platformResourceId}, got ${realPlatformId}`, {
+                expTr, actualPlatformResourceId: realPlatformId,
               });
             }
-            if (expTr.platformResourceId && seg.transition.platformResourceId && seg.transition.platformResourceId !== expTr.platformResourceId) {
-              throw fail('DRAFT_READBACK_MISMATCH', `Transition platformResourceId mismatch on segment ${expTr.leftSegId}: expected ${expTr.platformResourceId}, got ${seg.transition.platformResourceId}`, {
-                expTr, actualPlatformResourceId: seg.transition.platformResourceId,
+            const effectiveFps = expTr.fps || 30;
+            const frameToleranceMs = Math.ceil(1000 / effectiveFps) + 2;
+            const actualDurationMs = leftSeg.transition.durationMs;
+            if (actualDurationMs === null || Math.abs(actualDurationMs - expTr.requestedDurationMs) > frameToleranceMs) {
+              throw failReadback(`Transition duration mismatch on segment ${expTr.leftSegId}: requested ${expTr.requestedDurationMs}ms, got ${actualDurationMs}ms (tolerance=${frameToleranceMs}ms @ ${effectiveFps}fps)`, {
+                expTr, actualDurationMs, fps: effectiveFps, frameToleranceMs,
               });
             }
-            targetRes.transitionXmlId = seg.transition.xmlId;
-            targetRes.resourceRef = seg.transition.assetRef ?? targetRes.resourceRef ?? null;
-            targetRes.platformResourceId = seg.transition.platformResourceId ?? expTr.platformResourceId;
+            targetRes.transitionXmlId = leftSeg.transition.xmlId;
+            targetRes.resourceRef = realRef;
+            targetRes.platformResourceId = realPlatformId;
+            targetRes.immediateDurationMs = actualDurationMs;
             targetRes.actualDurationMs = actualDurationMs;
+            targetRes.durationDeltaMs = Math.round((actualDurationMs - expTr.requestedDurationMs) * 1000) / 1000;
             targetRes.durationSnapped = Math.abs(actualDurationMs - expTr.requestedDurationMs) > 0.01;
+            targetRes.fps = effectiveFps;
+            targetRes.frameToleranceMs = frameToleranceMs;
             targetRes.oldSegId = expTr.leftSegId;
-            targetRes.newSegId = seg.segId;
-            targetRes.segIdReassigned = segIdReassigned;
+            targetRes.newSegId = leftSeg.segId;
+            targetRes.rightSegId = rightSeg.segId;
+            targetRes.segIdReassigned = leftReassigned || rightReassigned;
+            targetRes.cutpointVerified = true;
             targetRes.stateHashAfter = readbackStateHash;
           }
         }
