@@ -58,6 +58,15 @@ import {
   planTransitionOperations,
   resolveRequestExpectedStateHash,
 } from './transition-plan.mjs';
+import { applyAdjustXmlMutations } from './color-adjustment.mjs';
+import {
+  applyVisualEffectXmlMutations,
+  validateSliderParamsAgainstMetadata,
+} from './visual-effects.mjs';
+import {
+  VISUAL_OPERATION_TYPES,
+  planVisualOperations,
+} from './visual-plan.mjs';
 
 function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
@@ -1318,6 +1327,7 @@ export class DraftRuntimeClient {
     ].includes(o.type));
     const subtitlePlan = subtitleOps.length ? planSubtitleOperations(parsed, subtitleOps, { fps }) : null;
     const transitionOps = ops.filter((o) => TRANSITION_OPERATION_TYPES.has(o.type));
+    const visualOps = ops.filter((o) => VISUAL_OPERATION_TYPES.has(o.type));
     const reqHash = resolveRequestExpectedStateHash(ops, {
       required: false,
       parsedStateHash: parsed.state?.verifiable ? (parsed.state?.stateHash ?? null) : null,
@@ -1326,7 +1336,10 @@ export class DraftRuntimeClient {
     const transitionPlan = transitionOps.length
       ? planTransitionOperations(parsed, transitionOps, { requireStateHash: false })
       : null;
-    const missingStateHash = Boolean(transitionOps.length > 0 && reqHash === undefined);
+    const visualPlan = visualOps.length
+      ? planVisualOperations(parsed, visualOps, { requireStateHash: false })
+      : null;
+    const missingStateHash = Boolean((transitionOps.length > 0 || visualOps.length > 0) && reqHash === undefined);
     return {
       ok: true,
       dryRun: true,
@@ -1349,7 +1362,11 @@ export class DraftRuntimeClient {
       },
       subtitlePlan,
       transitionPlan,
+      visualPlan,
       cutpoints: parsed.cutpoints || [],
+      filters: parsed.filters || [],
+      effects: parsed.effects || [],
+      adjustments: parsed.adjustments || [],
     };
   }
 
@@ -1665,9 +1682,9 @@ export class DraftRuntimeClient {
       trace.stage = 'precheck';
       // R5-0.1: validate request-level expectedStateHash BEFORE per-op loop so
       // conflicting hashes always report DRAFT_STATE_HASH_CONFLICT cleanly.
-      const hasTransitionOp = ops.some((o) => o && TRANSITION_OPERATION_TYPES.has(o.type));
+      const requiresStateHash = ops.some((o) => o && (TRANSITION_OPERATION_TYPES.has(o.type) || VISUAL_OPERATION_TYPES.has(o.type)));
       const requestHash = resolveRequestExpectedStateHash(ops, {
-        required: hasTransitionOp,
+        required: requiresStateHash,
         parsedStateHash: draftInfoHash,
         stage: 'precheck',
       });
@@ -1676,6 +1693,7 @@ export class DraftRuntimeClient {
       const preResolvedUpdates = new Map();
       const subtitleOpsWithIndex = [];
       const transitionOpsWithIndex = [];
+      const visualOpsWithIndex = [];
       let batchExpectedStateHash = requestHash;
       let hasMutatingOp = false;
 
@@ -1759,6 +1777,8 @@ export class DraftRuntimeClient {
           subtitleOpsWithIndex.push({ index: i, op });
         } else if (TRANSITION_OPERATION_TYPES.has(op.type)) {
           transitionOpsWithIndex.push({ index: i, op });
+        } else if (VISUAL_OPERATION_TYPES.has(op.type)) {
+          visualOpsWithIndex.push({ index: i, op });
         } else {
           throw fail('INVALID_OPERATIONS', `Unsupported batch operation type: ${String(op.type)}`);
         }
@@ -1792,7 +1812,23 @@ export class DraftRuntimeClient {
         }
       }
 
-      // Pure no-op batch (e.g. import_subtitles skip or identical add/update transition):
+      // Plan and validate all visual operations (adjust/filter/effect) together before any bind/write.
+      const visualPlanByIndex = new Map();
+      let visualPlan = null;
+      if (visualOpsWithIndex.length > 0) {
+        const normalizedVisualOps = visualOpsWithIndex.map((x) => ({
+          ...x.op,
+          expectedStateHash: batchExpectedStateHash,
+        }));
+        visualPlan = planVisualOperations(parsedBefore, normalizedVisualOps, { requireStateHash: true });
+        for (let k = 0; k < visualOpsWithIndex.length; k++) {
+          const step = visualPlan.steps[k];
+          visualPlanByIndex.set(visualOpsWithIndex[k].index, step);
+          if (!step.noop) hasMutatingOp = true;
+        }
+      }
+
+      // Pure no-op batch (e.g. import_subtitles skip or identical add/update transition/adjust/filter):
       // perform ZERO apply / ZERO write / ZERO mirror.
       if (!hasMutatingOp) {
         trace.stage = 'noop';
@@ -1800,6 +1836,7 @@ export class DraftRuntimeClient {
         return ops.map((op, i) => {
           const sp = subtitlePlanByIndex.get(i);
           const tp = transitionPlanByIndex.get(i);
+          const vp = visualPlanByIndex.get(i);
           return {
             type: op.type,
             ...(sp ? {
@@ -1820,6 +1857,10 @@ export class DraftRuntimeClient {
               requestedDurationMs: tp.requestedDurationMs,
               actualDurationMs: tp.previousDurationMs ?? null,
             } : {}),
+            ...(vp ? {
+              noop: true,
+              noOp: true,
+            } : {}),
             revision: session.revision,
             commitStats,
           };
@@ -1830,25 +1871,49 @@ export class DraftRuntimeClient {
       trace.stage = 'import_resources';
       const resourceByPath = mediaPaths.length ? await this._importMediaResources(mediaPaths) : new Map();
 
-      // Phase 2b: bind deduplicated native transition resources inside the real target session workspace.
+      // Phase 2b: deduplicated native resource binding across R4 transitions + R5 filters/effects.
       const boundTransitionRefById = new Map();
+      const boundVisualByKey = new Map(); // `${type}:${platformResourceId}` -> bound item
       const boundTransitionStats = [];
-      if (transitionPlan && transitionPlan.requiredResources.length > 0) {
-        trace.stage = 'bind_transitions';
-        for (const req of transitionPlan.requiredResources) {
+      const dedupBindMap = new Map();
+      for (const req of (transitionPlan?.requiredResources || [])) {
+        dedupBindMap.set(`${req.type}:${req.platformResourceId}`, req);
+      }
+      for (const req of (visualPlan?.requiredResources || [])) {
+        dedupBindMap.set(`${req.type}:${req.platformResourceId}`, req);
+      }
+      if (dedupBindMap.size > 0) {
+        trace.stage = 'bind_resources';
+        for (const [key, req] of dedupBindMap.entries()) {
           const boundRes = await this.bindNativeResource({
             resourceId: req.platformResourceId,
             type: req.type,
             workspaceDir: session.workspaceDir,
             keyword: req.keyword || '',
           });
-          boundTransitionRefById.set(req.platformResourceId, boundRes.bound.workspaceAssetRef);
+          if (req.type === 'transition') {
+            boundTransitionRefById.set(req.platformResourceId, boundRes.bound.workspaceAssetRef);
+          } else {
+            boundVisualByKey.set(key, boundRes.bound);
+          }
           boundTransitionStats.push({
             type: req.type,
             platformResourceId: req.platformResourceId,
             workspaceAssetRef: boundRes.bound.workspaceAssetRef,
             resourceMapVerified: boundRes.bound.resourceMapVerified,
           });
+        }
+      }
+
+      // Phase 2c: validate effect sliderParams strictly against REAL bound resource metadata BEFORE editing XML!
+      if (visualPlan) {
+        for (const step of visualPlan.steps) {
+          if (step.noop || step.kind !== 'effect' || step.action === 'remove') continue;
+          const sp = step.sliderParams || {};
+          if (Object.keys(sp).length === 0) continue;
+          const bound = boundVisualByKey.get(`effect:${step.platformResourceId}`);
+          const declared = bound?.sliderParams || [];
+          step.sliderParams = validateSliderParamsAgainstMetadata(sp, declared, { resourceId: step.platformResourceId });
         }
       }
 
@@ -1871,6 +1936,10 @@ export class DraftRuntimeClient {
       const expectedSubAdditions = [];
       const transitionMutations = [];
       const expectedTransitions = [];
+      const adjustMutations = [];
+      const visualMutations = [];
+      const expectedAdjustments = [];
+      const expectedVisuals = [];
       let expectedCanvas = null;
 
       for (let i = 0; i < ops.length; i++) {
@@ -2198,11 +2267,81 @@ export class DraftRuntimeClient {
               removedPlatformResourceId: tp.previousPlatformResourceId,
             });
           }
+        } else if (VISUAL_OPERATION_TYPES.has(op.type)) {
+          const vp = visualPlanByIndex.get(i);
+          if (vp.noop) {
+            opResults.push({ type: op.type, noop: true, noOp: true });
+          } else if (op.type === 'set_adjustments' || op.type === 'reset_adjustments' || op.type === 'copy_adjustments') {
+            for (const t of vp.targets) {
+              if (t.noop || Object.keys(t.patch).length === 0) continue;
+              adjustMutations.push({ hostXmlId: t.xmlId, patch: t.patch });
+              expectedAdjustments.push({ opResultIndex: opResults.length, segId: t.segId, xmlId: t.xmlId, patch: t.patch });
+            }
+            opResults.push({
+              type: op.type,
+              noop: false,
+              targets: vp.targets.map((t) => ({ segId: t.segId, patch: t.patch, noop: t.noop })),
+            });
+          } else if (vp.kind === 'filter' || vp.kind === 'effect') {
+            const bound = vp.platformResourceId ? boundVisualByKey.get(`${vp.kind}:${vp.platformResourceId}`) : null;
+            const assetRef = (vp.action === 'add' || vp.resourceChanged) ? bound?.workspaceAssetRef : undefined;
+            const xmlId = vp.action === 'add' && vp.scope === 'range'
+              ? `ext-${vp.kind === 'filter' ? 'flt' : 'ef'}-${randomUUID().slice(0, 8)}`
+              : vp.xmlId;
+            visualMutations.push({
+              kind: vp.kind,
+              scope: vp.scope,
+              action: vp.action,
+              ...(vp.hostXmlId ? { hostXmlId: vp.hostXmlId } : {}),
+              ...(xmlId ? { xmlId } : {}),
+              ...(vp.instanceIndex !== undefined ? { instanceIndex: vp.instanceIndex } : {}),
+              ...(assetRef !== undefined ? { assetRef } : {}),
+              ...(vp.kind === 'filter' && vp.intensity !== undefined ? { intensity: vp.intensity } : {}),
+              ...(vp.kind === 'effect' && vp.applyType !== undefined ? { applyType: vp.applyType } : {}),
+              ...(vp.scope === 'range' && vp.startMs !== undefined ? { startMs: vp.startMs } : {}),
+              ...(vp.scope === 'range' && vp.durationMs !== undefined ? { durationMs: vp.durationMs } : {}),
+              ...(vp.kind === 'effect' && vp.sliderParams && Object.keys(vp.sliderParams).length > 0 ? { sliderParams: vp.sliderParams } : {}),
+            });
+            expectedVisuals.push({
+              opResultIndex: opResults.length,
+              kind: vp.kind,
+              scope: vp.scope,
+              action: vp.action,
+              hostSegId: vp.hostSegId ?? null,
+              segId: vp.segId ?? null,
+              xmlId: xmlId ?? null,
+              platformResourceId: vp.platformResourceId ?? null,
+              intensity: vp.intensity,
+              applyType: vp.applyType,
+              sliderParams: vp.sliderParams || null,
+            });
+            opResults.push({
+              type: op.type,
+              noop: false,
+              kind: vp.kind,
+              scope: vp.scope,
+              action: vp.action,
+              ...(vp.hostSegId ? { hostSegId: vp.hostSegId } : {}),
+              ...(vp.segId ? { segId: vp.segId } : {}),
+              ...(xmlId ? { xmlId } : {}),
+              ...(assetRef ? { resourceRef: assetRef } : {}),
+              ...(vp.platformResourceId ? { platformResourceId: vp.platformResourceId } : {}),
+              ...(vp.intensity !== undefined ? { intensity: vp.intensity } : {}),
+              ...(vp.applyType !== undefined ? { applyType: vp.applyType } : {}),
+              ...(vp.sliderParams && Object.keys(vp.sliderParams).length > 0 ? { sliderParams: vp.sliderParams } : {}),
+            });
+          }
         }
       }
 
       if (transitionMutations.length > 0) {
         xml = applyTransitionXmlMutations(xml, transitionMutations).xml;
+      }
+      if (adjustMutations.length > 0) {
+        xml = applyAdjustXmlMutations(xml, adjustMutations).xml;
+      }
+      if (visualMutations.length > 0) {
+        xml = applyVisualEffectXmlMutations(xml, visualMutations).xml;
       }
 
       if (mainFragments.length > 0) {
@@ -2254,7 +2393,9 @@ export class DraftRuntimeClient {
         || expectedSubUpdates.length > 0
         || expectedSubDeletions.length > 0
         || expectedSubAdditions.length > 0
-        || expectedTransitions.length > 0;
+        || expectedTransitions.length > 0
+        || expectedAdjustments.length > 0
+        || expectedVisuals.length > 0;
       let readbackStateHash = null;
       if (needsStructuredReadback) {
         const readbackParsed = this.inspect();
@@ -2390,6 +2531,44 @@ export class DraftRuntimeClient {
         for (const upd of expectedTextUpdates) {
           this._verifyUpdatedTextReadback(readbackParsed, upd);
         }
+        for (const expAdj of expectedAdjustments) {
+          const seg = readbackParsed.segments.find((s) => s.segId === expAdj.segId)
+            || readbackParsed.segments.find((s) => s.xmlId === expAdj.xmlId);
+          if (!seg) throw failReadback(`Adjusted segment ${expAdj.segId} missing on readback`, { expAdj });
+          const actualExplicit = seg.adjust?.explicit || {};
+          for (const [k, v] of Object.entries(expAdj.patch)) {
+            const actualVal = actualExplicit[k];
+            const effectiveActual = actualVal === undefined ? 0 : Number(actualVal);
+            if (!Number.isFinite(effectiveActual) || Math.abs(effectiveActual - v) > 0.01) {
+              throw failReadback(`Adjust field "${k}" mismatch on segment ${expAdj.segId}: requested ${v}, got ${actualVal}`, { expAdj, field: k, actualVal });
+            }
+          }
+          const tr = opResults[expAdj.opResultIndex];
+          tr.visualVerified = true;
+          tr.stateHashAfter = readbackStateHash;
+          tr.actualExplicit = actualExplicit;
+        }
+        for (const expV of expectedVisuals) {
+          const list = expV.kind === 'filter' ? (readbackParsed.filters || []) : (readbackParsed.effects || []);
+          const tr = opResults[expV.opResultIndex];
+          if (expV.action === 'remove') {
+            const stillPresent = expV.scope === 'range'
+              ? list.some((x) => x.scope === 'range' && ((expV.segId && x.segId === expV.segId) || (expV.xmlId && x.xmlId === expV.xmlId)))
+              : list.some((x) => x.scope === 'clip' && x.hostSegId === expV.hostSegId && (!expV.platformResourceId || x.platformResourceId === expV.platformResourceId));
+            if (stillPresent) throw failReadback(`Removed ${expV.kind} (${expV.scope}) is still present on readback`, { expV });
+            tr.removed = true;
+            tr.visualVerified = true;
+            tr.stateHashAfter = readbackStateHash;
+          } else {
+            const hit = expV.scope === 'range'
+              ? list.find((x) => x.scope === 'range' && ((expV.segId && x.segId === expV.segId) || (expV.xmlId && x.xmlId === expV.xmlId)))
+              : list.find((x) => x.scope === 'clip' && x.hostSegId === expV.hostSegId && (!expV.platformResourceId || x.platformResourceId === expV.platformResourceId));
+            if (!hit) throw failReadback(`Expected ${expV.kind} (${expV.scope}) missing on readback`, { expV });
+            tr.actual = hit;
+            tr.visualVerified = true;
+            tr.stateHashAfter = readbackStateHash;
+          }
+        }
         for (const del of expectedSubDeletions) {
           const stillThere = readbackParsed.segments.some((s) => (del.segId ? s.segId === del.segId : s.xmlId === del.xmlId));
           if (stillThere) {
@@ -2466,7 +2645,11 @@ export class DraftRuntimeClient {
       return opResults.map((r) => ({
         ...r,
         revision: session.revision,
-        ...(r.type === 'update_text' || SUBTITLE_OP_TYPES.has(r.type) ? { contentVerified: true } : (TRANSITION_OPERATION_TYPES.has(r.type) ? { transitionVerified: true } : { refVerified: true })),
+        ...(r.type === 'update_text' || SUBTITLE_OP_TYPES.has(r.type)
+          ? { contentVerified: true }
+          : (TRANSITION_OPERATION_TYPES.has(r.type)
+            ? { transitionVerified: true }
+            : (VISUAL_OPERATION_TYPES.has(r.type) ? { visualVerified: true } : { refVerified: true }))),
         commitStats,
         ...(warnings.length ? { warnings } : {}),
         committedBytes: applied.committed.bytes,

@@ -180,11 +180,14 @@ test('tools/list exposes all eleven real-draft tools (6 R1/R2 + 5 R3) with compl
   assert.equal(byName.jianying_edit_task.inputSchema.properties.prompt, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.channel, undefined);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.type, 'array');
-  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 15);
+  assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.length, 24);
   assert.deepEqual(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.map((o) => o.properties.type.const), [
     'set_canvas', 'add_video', 'add_audio', 'add_image', 'add_text', 'update_text',
     'import_subtitles', 'update_subtitle', 'shift_subtitles', 'delete_subtitles', 'replace_subtitles', 'set_subtitle_style',
     'add_transition', 'update_transition', 'remove_transition',
+    'set_adjustments', 'reset_adjustments', 'copy_adjustments',
+    'add_filter', 'update_filter', 'remove_filter',
+    'add_effect', 'update_effect', 'remove_effect',
   ]);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.operations.items.oneOf.every((o) => o.additionalProperties === false), true);
   assert.equal(byName.jianying_edit_task.inputSchema.properties.openAfter.type, 'boolean');

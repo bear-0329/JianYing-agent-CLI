@@ -93,6 +93,30 @@ export {
   resolveRequestExpectedStateHash,
 } from './transition-plan.mjs';
 export {
+  ADJUST_SIGNED_FIELDS,
+  ADJUST_UNSIGNED_FIELDS,
+  ALL_ADJUST_FIELDS,
+  HSL_COLORS,
+  ADJUST_FIELD_RANGES,
+  validateAdjustPatch,
+  validateAdjustFieldList,
+  extractAdjustFromNode,
+  applyAdjustXmlMutations,
+  diffDraftAdjustments,
+} from './color-adjustment.mjs';
+export {
+  validateSliderParamsAgainstMetadata,
+  extractLocalFiltersFromNode,
+  extractLocalEffectsFromNode,
+  extractStandaloneVisualNodes,
+  applyVisualEffectXmlMutations,
+  diffDraftVisualEffects,
+} from './visual-effects.mjs';
+export {
+  VISUAL_OPERATION_TYPES,
+  planVisualOperations,
+} from './visual-plan.mjs';
+export {
   inspectDraft,
   inspectDraftDirect,
   preflightDraftOperations,

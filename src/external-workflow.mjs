@@ -19,6 +19,8 @@ import { validateSubtitleStyle, planSubtitleOperations } from './subtitle-xml.mj
 import { auditMaterials as auditMaterialsCore, planRelink as planRelinkCore } from './material-audit.mjs';
 import { validateNativeSearchArgs, validatePlatformResourceId } from './native-catalog.mjs';
 import { TRANSITION_OPERATION_TYPES, planTransitionOperations, resolveRequestExpectedStateHash } from './transition-plan.mjs';
+import { VISUAL_OPERATION_TYPES, planVisualOperations } from './visual-plan.mjs';
+import { validateAdjustPatch, validateAdjustFieldList } from './color-adjustment.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
 export const MAX_OPERATIONS = 200;
@@ -102,6 +104,15 @@ const OPERATION_KEYS = {
   add_transition: ['type', 'leftSegId', 'rightSegId', 'platformResourceId', 'resourceType', 'keyword', 'durationMs', 'expectedStateHash'],
   update_transition: ['type', 'leftSegId', 'rightSegId', 'durationMs', 'platformResourceId', 'resourceType', 'keyword', 'expectedDurationMs', 'expectedPlatformResourceId', 'expectedStateHash'],
   remove_transition: ['type', 'leftSegId', 'rightSegId', 'expectedDurationMs', 'expectedPlatformResourceId', 'expectedStateHash'],
+  set_adjustments: ['type', 'segIds', 'patch', 'expectedStateHash'],
+  reset_adjustments: ['type', 'segIds', 'fields', 'expectedStateHash'],
+  copy_adjustments: ['type', 'sourceSegId', 'targetSegIds', 'fields', 'missingFieldPolicy', 'expectedStateHash'],
+  add_filter: ['type', 'scope', 'hostSegId', 'startMs', 'durationMs', 'platformResourceId', 'keyword', 'intensity', 'expectedStateHash'],
+  update_filter: ['type', 'scope', 'hostSegId', 'segId', 'platformResourceId', 'expectedPlatformResourceId', 'keyword', 'intensity', 'startMs', 'durationMs', 'expectedStateHash'],
+  remove_filter: ['type', 'scope', 'hostSegId', 'segId', 'expectedPlatformResourceId', 'expectedStateHash'],
+  add_effect: ['type', 'scope', 'hostSegId', 'startMs', 'durationMs', 'applyType', 'platformResourceId', 'keyword', 'sliderParams', 'expectedStateHash'],
+  update_effect: ['type', 'scope', 'hostSegId', 'segId', 'platformResourceId', 'expectedPlatformResourceId', 'keyword', 'sliderParams', 'startMs', 'durationMs', 'applyType', 'expectedStateHash'],
+  remove_effect: ['type', 'scope', 'hostSegId', 'segId', 'expectedPlatformResourceId', 'expectedStateHash'],
 };
 
 function checkOperationKeys(op, index, type) {
@@ -389,6 +400,56 @@ export function validateOperations(operations) {
         ...(raw.expectedStateHash !== undefined ? { expectedStateHash: raw.expectedStateHash } : {}),
       };
     }
+    if (VISUAL_OPERATION_TYPES.has(type)) {
+      if (raw.expectedStateHash !== undefined && (typeof raw.expectedStateHash !== 'string' || !raw.expectedStateHash.trim())) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].expectedStateHash must be a non-empty string when provided`);
+      }
+      if (type === 'set_adjustments') {
+        if (!Array.isArray(raw.segIds) || raw.segIds.length === 0) throw fail('INVALID_OPERATIONS', `operations[${index}].segIds must be a non-empty array`);
+        validateAdjustPatch(raw.patch, { label: `operations[${index}].patch` });
+        return { ...raw };
+      }
+      if (type === 'reset_adjustments') {
+        if (!Array.isArray(raw.segIds) || raw.segIds.length === 0) throw fail('INVALID_OPERATIONS', `operations[${index}].segIds must be a non-empty array`);
+        validateAdjustFieldList(raw.fields, { label: `operations[${index}].fields` });
+        return { ...raw };
+      }
+      if (type === 'copy_adjustments') {
+        if (typeof raw.sourceSegId !== 'string' || !raw.sourceSegId.trim()) throw fail('INVALID_OPERATIONS', `operations[${index}].sourceSegId must be a non-empty string`);
+        if (!Array.isArray(raw.targetSegIds) || raw.targetSegIds.length === 0) throw fail('INVALID_OPERATIONS', `operations[${index}].targetSegIds must be a non-empty array`);
+        validateAdjustFieldList(raw.fields, { label: `operations[${index}].fields` });
+        if (raw.missingFieldPolicy !== undefined && !['preserve', 'reset'].includes(raw.missingFieldPolicy)) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}].missingFieldPolicy must be "preserve" or "reset"`);
+        }
+        return { ...raw };
+      }
+      if (raw.platformResourceId !== undefined) {
+        validatePlatformResourceId(raw.platformResourceId, `operations[${index}].platformResourceId`);
+      }
+      if (raw.expectedPlatformResourceId !== undefined) {
+        validatePlatformResourceId(raw.expectedPlatformResourceId, `operations[${index}].expectedPlatformResourceId`);
+      }
+      if (type === 'add_filter' || type === 'add_effect') {
+        validatePlatformResourceId(raw.platformResourceId, `operations[${index}].platformResourceId`);
+      }
+      if (type === 'add_filter' || type === 'update_filter') {
+        checkOptionalNumber(raw, 'intensity', index, { min: 0, max: 100 });
+      }
+      if (type === 'add_effect' || type === 'update_effect') {
+        if (raw.applyType !== undefined && !['main', 'global'].includes(raw.applyType)) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}].applyType must be "main" or "global"`);
+        }
+        if (raw.sliderParams !== undefined && (!raw.sliderParams || typeof raw.sliderParams !== 'object' || Array.isArray(raw.sliderParams))) {
+          throw fail('INVALID_OPERATIONS', `operations[${index}].sliderParams must be a plain object`);
+        }
+      }
+      if (raw.scope !== undefined && !['clip', 'range'].includes(raw.scope)) {
+        throw fail('INVALID_OPERATIONS', `operations[${index}].scope must be "clip" or "range"`);
+      }
+      checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
+      checkOptionalNumber(raw, 'durationMs', index, { integer: true, min: 1 });
+      return { ...raw };
+    }
     // add_text
     if (typeof raw.text !== 'string' || !raw.text.length) throw fail('INVALID_OPERATIONS', `operations[${index}].text must be a non-empty string`);
     checkOptionalNumber(raw, 'startMs', index, { integer: true, min: 0 });
@@ -470,6 +531,7 @@ export async function editDraftDirect({
     const updateOps = ops.filter((o) => o.type === 'update_text');
     const subtitleOps = ops.filter((o) => SUBTITLE_OPERATION_TYPES.has(o.type));
     const transitionOps = ops.filter((o) => TRANSITION_OPERATION_TYPES.has(o.type));
+    const visualOps = ops.filter((o) => VISUAL_OPERATION_TYPES.has(o.type));
     const currentInfo = typeof runtime.getSessionInfo === 'function' ? runtime.getSessionInfo() : null;
     const isEmptyDraft = (currentInfo?.segmentCount ?? 0) === 0;
     if (isEmptyDraft && subtitleOps.length > 0) {
@@ -482,11 +544,16 @@ export async function editDraftDirect({
         stage: 'preflight',
       });
     }
-    if ((updateOps.length > 0 || subtitleOps.length > 0 || transitionOps.length > 0) && typeof runtime.inspect === 'function') {
+    if (isEmptyDraft && visualOps.length > 0) {
+      throw fail('VISUAL_REQUIRES_SEEDED_MAIN', 'Visual operations (adjust/filter/effect) require an existing seeded draft; add media first, inspect the draft, then apply visual edits with expectedStateHash.', {
+        stage: 'preflight',
+      });
+    }
+    if ((updateOps.length > 0 || subtitleOps.length > 0 || transitionOps.length > 0 || visualOps.length > 0) && typeof runtime.inspect === 'function') {
       const initialParsed = runtime.inspect({ projectId });
-      // R5-0.1: Enforce single request-level expectedStateHash (required for transition ops).
+      // R5-0.1: Enforce single request-level expectedStateHash (required for transition/visual ops).
       const reqHash = resolveRequestExpectedStateHash(ops, {
-        required: transitionOps.length > 0,
+        required: transitionOps.length > 0 || visualOps.length > 0,
         parsedStateHash: initialParsed.state?.verifiable ? (initialParsed.state?.stateHash ?? null) : null,
         stage: 'preflight',
       });
@@ -500,14 +567,17 @@ export async function editDraftDirect({
         const normalizedTr = transitionOps.map((o) => ({ ...o, expectedStateHash: reqHash }));
         planTransitionOperations(initialParsed, normalizedTr, { requireStateHash: true });
       }
+      if (visualOps.length > 0) {
+        const normalizedVis = visualOps.map((o) => ({ ...o, expectedStateHash: reqHash }));
+        planVisualOperations(initialParsed, normalizedVis, { requireStateHash: true });
+      }
     }
 
     // Unified batch path for DraftRuntimeClient:
-    // - Non-empty draft with >= 2 ops OR containing any R2 subtitle / R4 transition op: single applyBatch
+    // - Non-empty draft with >= 2 ops OR containing any R2 subtitle / R4 transition / R5 visual op: single applyBatch
     //   (unified precheck + deduplicated resource bind + 1 apply + 1 write).
-    // - Empty draft with > 2 ops (non-subtitle/non-transition): seed <main> with first add_video then batch remaining.
     const shouldBatch = typeof runtime.applyBatch === 'function' && (
-      (!isEmptyDraft && (ops.length >= 2 || subtitleOps.length > 0 || transitionOps.length > 0))
+      (!isEmptyDraft && (ops.length >= 2 || subtitleOps.length > 0 || transitionOps.length > 0 || visualOps.length > 0))
       || (isEmptyDraft && ops.length > 2)
     );
     if (shouldBatch) {
@@ -807,13 +877,15 @@ export async function preflightDraftOperations({
     const subtitleOps = ops.filter((o) => SUBTITLE_OPERATION_TYPES.has(o.type));
     const subtitlePlan = subtitleOps.length ? planSubtitleOperations(parsed, subtitleOps, { fps }) : null;
     const transitionOps = ops.filter((o) => TRANSITION_OPERATION_TYPES.has(o.type));
+    const visualOps = ops.filter((o) => VISUAL_OPERATION_TYPES.has(o.type));
     const reqHash = resolveRequestExpectedStateHash(ops, {
       required: false,
       parsedStateHash: parsed.state?.verifiable ? (parsed.state?.stateHash ?? null) : null,
       stage: 'preflight',
     });
     const transitionPlan = transitionOps.length ? planTransitionOperations(parsed, transitionOps, { requireStateHash: false }) : null;
-    const missingStateHash = Boolean(transitionOps.length > 0 && reqHash === undefined);
+    const visualPlan = visualOps.length ? planVisualOperations(parsed, visualOps, { requireStateHash: false }) : null;
+    const missingStateHash = Boolean((transitionOps.length > 0 || visualOps.length > 0) && reqHash === undefined);
     return {
       ok: true,
       dryRun: true,
@@ -830,7 +902,11 @@ export async function preflightDraftOperations({
       },
       subtitlePlan,
       transitionPlan,
+      visualPlan,
       cutpoints: parsed.cutpoints || [],
+      filters: parsed.filters || [],
+      effects: parsed.effects || [],
+      adjustments: parsed.adjustments || [],
     };
   } finally {
     if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }

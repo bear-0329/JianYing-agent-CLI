@@ -7,6 +7,16 @@ import {
   buildCutpointsAndTransitions,
   diffDraftTransitions,
 } from './transition-xml.mjs';
+import {
+  extractAdjustFromNode,
+  diffDraftAdjustments,
+} from './color-adjustment.mjs';
+import {
+  extractLocalFiltersFromNode,
+  extractLocalEffectsFromNode,
+  extractStandaloneVisualNodes,
+  diffDraftVisualEffects,
+} from './visual-effects.mjs';
 
 function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
@@ -209,6 +219,15 @@ export function parseBlueprintDraft({
       const transition = (tag === 'video' || tag === 'image')
         ? extractTransitionFromNode(node, { resourceByRef, idByXmlId })
         : null;
+      const adjust = (tag === 'video' || tag === 'image')
+        ? extractAdjustFromNode(node, { readOnlyHost: false })
+        : null;
+      const localFilters = (tag === 'video' || tag === 'image')
+        ? extractLocalFiltersFromNode(node, { resourceByRef, hostSegId: segId, hostXmlId: xmlId })
+        : [];
+      const localEffects = (tag === 'video' || tag === 'image')
+        ? extractLocalEffectsFromNode(node, { resourceByRef, hostSegId: segId, hostXmlId: xmlId })
+        : [];
 
       const directStartMs = parseFiniteNum(timeEl?.attrs.start);
       const directDurationMs = parseFiniteNum(timeEl?.attrs.duration);
@@ -352,7 +371,7 @@ export function parseBlueprintDraft({
         fade: fadeEl ? { inMs: parseFiniteNum(fadeEl.attrs.in), outMs: parseFiniteNum(fadeEl.attrs.out) } : null,
         keyframeCount: keyframesEl ? keyframesEl.children.filter((c) => c.tag === 'keyframe').length : 0,
         transform: transformEl ? { ...transformEl.attrs } : null,
-        ...(tag === 'video' || tag === 'image' ? { transition } : {}),
+        ...(tag === 'video' || tag === 'image' ? { transition, adjust, localFilters, localEffects } : {}),
         ...(isTextLike ? {
           text: plainText,
           subCount: subs.length,
@@ -417,6 +436,12 @@ export function parseBlueprintDraft({
   }
 
   const { cutpoints, transitions } = buildCutpointsAndTransitions(segments);
+  const standaloneVisual = extractStandaloneVisualNodes(draftEl, { resourceByRef, idByXmlId });
+  const localFilterList = segments.flatMap((s) => s.localFilters || []);
+  const localEffectList = segments.flatMap((s) => s.localEffects || []);
+  const filters = [...localFilterList, ...standaloneVisual.filters];
+  const effects = [...localEffectList, ...standaloneVisual.effects];
+  const adjustments = standaloneVisual.adjustments;
   const manifest = extractSelectionManifest(selectionIndex);
   const totalDurationMs = maxEndMs;
   const normalizedHash = typeof draftInfoHash === 'string' && draftInfoHash.trim() ? draftInfoHash.trim() : null;
@@ -453,9 +478,15 @@ export function parseBlueprintDraft({
       total: segments.length,
       ...counts,
       transition: transitions.length,
+      filter: filters.length,
+      effect: effects.length,
+      adjustment: adjustments.length,
     },
     cutpoints,
     transitions,
+    filters,
+    effects,
+    adjustments,
     resources: Array.from(resourceUsages.values()).map((r) => ({
       ...r,
       usageCount: r.xmlIds.length,
@@ -657,6 +688,9 @@ function segmentSemanticProjection(seg) {
     style: seg.style ?? null,
     transform: seg.transform ?? null,
     transition: seg.transition ?? null,
+    adjust: seg.adjust ?? null,
+    localFilters: seg.localFilters ?? null,
+    localEffects: seg.localEffects ?? null,
   };
 }
 
@@ -716,12 +750,16 @@ export function diffDraftSegments(beforeParsed, afterParsed) {
     }
   }
 
+  const veDiff = diffDraftVisualEffects(beforeParsed, afterParsed);
   return {
     added,
     removed,
     changed,
     unchanged,
     transitions: diffDraftTransitions(beforeParsed, afterParsed),
+    adjustments: diffDraftAdjustments(beforeParsed, afterParsed),
+    filters: veDiff.filters,
+    effects: veDiff.effects,
     summary: {
       beforeCount: beforeMap.size,
       afterCount: afterMap.size,
