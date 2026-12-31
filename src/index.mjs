@@ -50,10 +50,43 @@ export {
   planSubtitleOperations,
 } from './subtitle-xml.mjs';
 export {
+  readWorkspaceMapsWithDiagnostics,
+  normalizeResourceKind,
+  extractExplicitMediaDurationMs,
+  extractResourceIdentity,
+  computeIntervalUnion,
+  canonicalizeLocalPath,
+  buildMaterialInventory,
+  filterMaterialInventory,
+} from './material-inventory.mjs';
+export {
+  hashFileSha256,
+  probeMediaFile,
+  classifyLocalFileAccess,
+  auditMaterials as auditMaterialInventory,
+  planRelink as planMaterialRelink,
+  relinkSegmentsInXml,
+} from './material-audit.mjs';
+export {
+  NATIVE_RESOURCE_TYPES,
+  redactSignedUrl,
+  sanitizeCatalogMetadata,
+  classifyTitleMatch,
+  sanitizeNativeResourceItem,
+  validateNativeSearchArgs,
+  parseNativeSearchResult,
+} from './native-catalog.mjs';
+export {
   inspectDraft,
   inspectDraftDirect,
   preflightDraftOperations,
   exportSubtitlesSrt,
+  listMaterials,
+  auditMaterials,
+  planRelink,
+  relinkMaterial,
+  searchNativeResources,
+  bindNativeResource,
   editDraftDirect,
   runDirectEditTask,
   runDirectEditAndExport,

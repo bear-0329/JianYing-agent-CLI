@@ -7,15 +7,17 @@
 // its canonical draft_info.json. The workflow edits while closed, then switches
 // the editor to it for preview/export.
 
-import { existsSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { existsSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { BlueprintKitError } from './errors.mjs';
 import { NativeBridgeClient } from './native-bridge.mjs';
 import { DraftRuntimeClient } from './draft-runtime.mjs';
 import { resolvePlainTextTarget, filterDraftInspection } from './draft-xml.mjs';
 import { normalizeSubtitleCues, serializeSrt } from './subtitle-srt.mjs';
 import { validateSubtitleStyle, planSubtitleOperations } from './subtitle-xml.mjs';
+import { auditMaterials as auditMaterialsCore, planRelink as planRelinkCore } from './material-audit.mjs';
+import { validateNativeSearchArgs } from './native-catalog.mjs';
 
 export const DEFAULT_DRAFTS_ROOT = join(homedir(), 'Movies/JianyingPro/User Data/Projects/com.lveditor.draft');
 export const MAX_OPERATIONS = 200;
@@ -781,3 +783,352 @@ export async function exportSubtitlesSrt({
 }
 
 export { inspectDraft as inspectDraftDirect };
+
+// ---------------------------------------------------------------------------
+// R3 Workflows: Material Inventory, Health/Dedup Audit, Relink Plan/Write,
+// and Stateless Native Resource Catalog Search/Bind.
+// ---------------------------------------------------------------------------
+
+async function resolveReadOnlyDraftDir({ projectId, draftDir, draftName, draftsRoot, bridge }) {
+  if (draftDir !== undefined) {
+    const absDir = assertDraftDirectory(draftDir);
+    // When both projectId and draftDir are supplied with a bridge that supports listProjects,
+    // verify they refer to the same draft directory instead of silently mixing them.
+    if (projectId && bridge && typeof bridge.listProjects === 'function') {
+      try {
+        const resolvedById = await resolveDraftDirectory({
+          projectId,
+          draftsRoot: draftsRoot ?? defaultDraftsRoot(),
+          bridge,
+        });
+        if (resolve(resolvedById) !== resolve(absDir)) {
+          throw fail('DRAFT_IDENTITY_MISMATCH', `Explicit draftDir (${absDir}) does not match projectId "${projectId}" (${resolvedById})`, {
+            projectId, draftDir: absDir, resolvedById,
+          });
+        }
+      } catch (err) {
+        if (err instanceof BlueprintKitError && err.code === 'DRAFT_IDENTITY_MISMATCH') throw err;
+        // If project list query isn't available/offline, honor explicit draftDir
+      }
+    }
+    return absDir;
+  }
+  return resolveDraftDirectory({
+    projectId: projectId ?? undefined,
+    draftName,
+    draftsRoot: draftsRoot ?? defaultDraftsRoot(),
+    bridge,
+  });
+}
+
+/**
+ * R3-A Read-only 3-layer material inventory (files, resources, usages) with
+ * full-draft-first filtering & stable pagination. 0 apply, 0 write, 0 mirror, no UI switch.
+ */
+export async function listMaterials({
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  view = 'all',
+  kind,
+  status,
+  filePath,
+  assetRef,
+  segId,
+  offset = 0,
+  limit,
+  expectedStateHash,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  const dir = await resolveReadOnlyDraftDir({ projectId, draftDir, draftName, draftsRoot, bridge });
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({
+    ...runtimeOptions,
+    ...(workspaceDir ? { workspaceDir } : {}),
+  });
+  try {
+    if (runtime.start) await runtime.start();
+    if (typeof runtime.listMaterials === 'function') {
+      return await runtime.listMaterials({
+        draftDir: dir,
+        ...(workspaceDir ? { workspaceDir } : {}),
+        projectId,
+        view, kind, status, filePath, assetRef, segId, offset, limit, expectedStateHash,
+      });
+    }
+    await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+    if (typeof runtime.inspectMaterials === 'function') {
+      return runtime.inspectMaterials({ projectId, view, kind, status, filePath, assetRef, segId, offset, limit, expectedStateHash });
+    }
+    throw fail('DRAFT_RUNTIME_UNSUPPORTED', 'Runtime does not implement listMaterials()/inspectMaterials()');
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+  }
+}
+
+/**
+ * R3-B Read-only material health check, content deduplication & manifest diffing.
+ * Quick mode (default) does stat-only checks; deep mode computes SHA-256 + FFprobe.
+ */
+export async function auditMaterials({
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  mode = 'quick',
+  allowedRoots = null,
+  includePaths = null,
+  baselineManifest = null,
+  forceRehash = false,
+  concurrency = 4,
+  probeTimeoutMs = 15000,
+  maxFiles = 500,
+  ffprobePath = 'ffprobe',
+  skipFfprobe = false,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  const inventory = await listMaterials({
+    projectId, draftDir, draftName, draftsRoot, workspaceDir, runtimeOptions, runtimeFactory, bridge,
+  });
+  return auditMaterialsCore(inventory, {
+    mode, allowedRoots, includePaths, baselineManifest, forceRehash,
+    concurrency, probeTimeoutMs, maxFiles, ffprobePath, skipFfprobe,
+  });
+}
+
+/**
+ * R3-C Strictly read-only candidate search and relink planner (`dryRun: true`).
+ */
+export async function planRelink({
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  searchRoots,
+  targetPath,
+  targetAssetRef,
+  targetSegIds,
+  baselineManifest = null,
+  expectedSha256 = null,
+  selectedCandidatePath = null,
+  maxDepth = 6,
+  maxCandidates = 50,
+  followSymlinks = false,
+  timeoutMs = 15000,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  const inventory = await listMaterials({
+    projectId, draftDir, draftName, draftsRoot, workspaceDir, runtimeOptions, runtimeFactory, bridge,
+  });
+  return planRelinkCore(inventory, {
+    searchRoots, targetPath, targetAssetRef, targetSegIds,
+    baselineManifest, expectedSha256, selectedCandidatePath,
+    maxDepth, maxCandidates, followSymlinks, timeoutMs,
+  });
+}
+
+/**
+ * R3-C Native relink write on a CLOSED draft. Requires explicit targetSegIds,
+ * newFilePath, verified expectedNewSha256, and expectedStateHash.
+ * Defaults to `openAfter: false` (does not switch UI unless caller opts in).
+ */
+export async function relinkMaterial({
+  projectId,
+  draftDir,
+  draftName,
+  draftsRoot,
+  targetSegIds,
+  oldAssetRefs = null,
+  newFilePath,
+  expectedNewSha256,
+  expectedStateHash,
+  searchRoots = null,
+  openAfter = false,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  if (typeof projectId !== 'string' || !projectId) throw fail('INVALID_PROJECT_ID', 'projectId is required');
+  if (!expectedStateHash || typeof expectedStateHash !== 'string' || !expectedStateHash.trim()) {
+    throw fail('INVALID_OPTIONS', '"expectedStateHash" is required for relinkMaterial');
+  }
+  if (!Array.isArray(targetSegIds) || targetSegIds.length === 0) {
+    throw fail('INVALID_OPTIONS', '"targetSegIds" must be a non-empty array of segment IDs');
+  }
+  if (typeof newFilePath !== 'string' || !isAbsolute(newFilePath)) {
+    throw fail('INVALID_OPERATION_PATH', '"newFilePath" must be an absolute path');
+  }
+  if (!existsSync(newFilePath)) {
+    throw fail('INVALID_OPERATION_PATH', `Candidate file does not exist: ${newFilePath}`);
+  }
+  if (Array.isArray(searchRoots) && searchRoots.length > 0) {
+    const realCand = realpathSync(resolve(newFilePath));
+    const inside = searchRoots.some((r) => {
+      if (typeof r !== 'string' || !isAbsolute(r) || !existsSync(r)) return false;
+      const base = realpathSync(resolve(r));
+      const rel = relative(base, realCand);
+      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+    });
+    if (!inside) {
+      throw fail('RELINK_OUTSIDE_SEARCH_ROOTS', `Candidate file "${newFilePath}" is outside allowed searchRoots`, {
+        newFilePath, searchRoots,
+      });
+    }
+  }
+
+  const bridgeClient = bridge || new NativeBridgeClient();
+  const state = await bridgeClient.getEditorState();
+  if (state?.ready && state.projectId === projectId) {
+    throw fail('DRAFT_IS_OPEN_IN_EDITOR',
+      `Draft ${projectId} is currently open in JianYing; close or switch away before relinking so JianYing does not overwrite the saved draft`,
+      { projectId, openProjectId: state.projectId, openProjectName: state.projectName });
+  }
+  const dir = await resolveReadOnlyDraftDir({ projectId, draftDir, draftName, draftsRoot, bridge: bridgeClient });
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({
+    ...runtimeOptions,
+    ...(workspaceDir ? { workspaceDir } : {}),
+  });
+  let relinkResult;
+  try {
+    if (runtime.start) await runtime.start();
+    await runtime.openDraft({ draftDir: dir, ...(workspaceDir ? { workspaceDir } : {}) });
+    relinkResult = await runtime.relinkMaterial({
+      projectId,
+      targetSegIds,
+      oldAssetRefs,
+      newFilePath,
+      expectedNewSha256,
+      expectedStateHash,
+    });
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+  }
+
+  let opened = null;
+  let preview = null;
+  if (openAfter === true) {
+    opened = await bridgeClient.openDraft({ projectId, confirmSwitch: true });
+    preview = await bridgeClient.getPreviewState({ projectId });
+  }
+  return {
+    ...relinkResult,
+    opened,
+    preview,
+  };
+}
+
+/**
+ * R3-D Stateless native JianYing resource catalog search (transition, filter,
+ * effect, font, etc.). Uses an isolated temporary scratch draft when draftDir is
+ * omitted so NO real JianYing draft or workspace is ever touched.
+ */
+export async function searchNativeResources({
+  type,
+  keyword,
+  limit = 5,
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  persistToWorkspace = false,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  const validated = validateNativeSearchArgs({ type, keyword, limit });
+  let scratchDir = null;
+  let targetDir;
+  if (draftDir !== undefined || projectId || draftName) {
+    targetDir = await resolveReadOnlyDraftDir({ projectId, draftDir, draftName, draftsRoot, bridge });
+  } else {
+    scratchDir = mkdtempSync(join(tmpdir(), 'jianying-kit-catalog-'));
+    writeFileSync(join(scratchDir, 'draft_info.json'), JSON.stringify({
+      id: 'CATALOG-SCRATCH',
+      canvas_config: { width: 1280, height: 720, ratio: 'original' },
+      duration: 0,
+      fps: 30,
+      tracks: [],
+      materials: {},
+    }));
+    targetDir = scratchDir;
+  }
+
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({
+    ...runtimeOptions,
+    ...(workspaceDir ? { workspaceDir } : {}),
+  });
+  try {
+    if (runtime.start) await runtime.start();
+    await runtime.openDraft({ draftDir: targetDir, ...(workspaceDir ? { workspaceDir } : {}) });
+    return await runtime.searchNativeResources({
+      type: validated.type,
+      keyword: validated.keyword,
+      limit: validated.limit,
+      persistToWorkspace: Boolean(persistToWorkspace),
+      workspaceDir: workspaceDir ?? null,
+    });
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+    if (scratchDir) { try { rmSync(scratchDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+  }
+}
+
+/**
+ * R3-D Cross-workspace exact native resource binding (`--import <resourceId> --type <type>`).
+ */
+export async function bindNativeResource({
+  resourceId,
+  type,
+  projectId = null,
+  draftDir,
+  draftName,
+  draftsRoot,
+  workspaceDir,
+  runtimeOptions = {},
+  runtimeFactory,
+  bridge,
+} = {}) {
+  let scratchDir = null;
+  let targetDir;
+  if (draftDir !== undefined || projectId || draftName) {
+    targetDir = await resolveReadOnlyDraftDir({ projectId, draftDir, draftName, draftsRoot, bridge });
+  } else {
+    scratchDir = mkdtempSync(join(tmpdir(), 'jianying-kit-bind-'));
+    writeFileSync(join(scratchDir, 'draft_info.json'), JSON.stringify({
+      id: 'BIND-SCRATCH',
+      canvas_config: { width: 1280, height: 720, ratio: 'original' },
+      duration: 0,
+      fps: 30,
+      tracks: [],
+      materials: {},
+    }));
+    targetDir = scratchDir;
+  }
+  const makeRuntime = runtimeFactory || ((opts) => new DraftRuntimeClient(opts));
+  const runtime = makeRuntime({
+    ...runtimeOptions,
+    ...(workspaceDir ? { workspaceDir } : {}),
+  });
+  try {
+    if (runtime.start) await runtime.start();
+    await runtime.openDraft({ draftDir: targetDir, ...(workspaceDir ? { workspaceDir } : {}) });
+    return await runtime.bindNativeResource({ resourceId, type, workspaceDir: workspaceDir ?? null });
+  } finally {
+    if (runtime.close) { try { await runtime.close(); } catch { /* best effort */ } }
+    if (scratchDir) { try { rmSync(scratchDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+  }
+}

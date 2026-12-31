@@ -15,6 +15,11 @@ import {
   inspectDraft,
   preflightDraftOperations,
   exportSubtitlesSrt,
+  listMaterials,
+  auditMaterials,
+  planRelink,
+  relinkMaterial,
+  searchNativeResources,
   runDirectEditTask,
   runDirectEditAndExport,
   runDirectCreateEditAndExport,
@@ -103,6 +108,11 @@ async function main() {
       'Direct external-agent commands (native bridge + direct native draft runtime; NO built-in Studio Agent / credits):',
       '  create-draft        --name <name> [--draft-id <id>] [--discovery <path>]',
       '  inspect-draft       (--project-id <id> | --draft-dir <abs> | --draft-name <name>) [--only-subtitles] [--start-ms n] [--end-ms n] [--offset n] [--limit n] [--workspace-dir <abs>] [--drafts-root <abs>]',
+      '  list-materials      (--project-id <id> | --draft-dir <abs> | --draft-name <name>) [--view all|files|resources|usages] [--kind <k>] [--status referenced|unreferenced] [--file-path <abs>] [--asset-ref <ref>] [--seg-id <uuid>] [--offset n] [--limit n] [--expected-state-hash <sha>]',
+      '  audit-materials     (--project-id <id> | --draft-dir <abs> | --draft-name <name>) [--mode quick|deep] [--baseline-manifest <abs.json>] [--manifest-out <abs.json>] [--force-rehash] [--concurrency n] [--skip-ffprobe]',
+      '  plan-relink         (--project-id <id> | --draft-dir <abs> | --draft-name <name>) --search-roots <dir1,dir2> (--target-path <abs> | --target-asset-ref <ref> | --target-seg-ids <id1,id2>) [--baseline-manifest <abs.json>] [--expected-sha256 <hex>] [--selected-candidate <abs>]',
+      '  relink-material     --project-id <id> --target-seg-ids <id1,id2> --new-file <abs> --expected-sha256 <hex> --expected-state-hash <sha> [--search-roots <dir1,dir2>] [--open] [--draft-dir <abs>]',
+      '  search-resources    --type <transition|filter|effect|font|...> --keyword <kw> [--limit 5]',
       '  preflight           (--project-id <id> | --draft-dir <abs>) (--operations <json> | --ops-file <path>) [--workspace-dir <abs>] [--drafts-root <abs>]',
       '  export-srt          (--project-id <id> | --draft-dir <abs>) [--out <abs.srt>] [--workspace-dir <abs>] [--drafts-root <abs>]',
       '  edit-task           --project-id <id> (--operations <json> | --ops-file <path>) [--no-open] [--draft-dir <abs>] [--workspace-dir <abs>] [--drafts-root <abs>]',
@@ -191,6 +201,101 @@ async function main() {
       ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}),
       ...commonEditArgs(args),
       ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
+    });
+  } else if (command === 'list-materials') {
+    if (!args['project-id'] && !args['draft-dir'] && !args['draft-name']) {
+      throw new Error('one of --project-id, --draft-dir, or --draft-name is required');
+    }
+    out = await listMaterials({
+      ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      ...(args.view !== undefined ? { view: String(args.view) } : {}),
+      ...(args.kind !== undefined ? { kind: String(args.kind) } : {}),
+      ...(args.status !== undefined ? { status: String(args.status) } : {}),
+      ...(args['file-path'] !== undefined ? { filePath: resolve(String(args['file-path'])) } : {}),
+      ...(args['asset-ref'] !== undefined ? { assetRef: String(args['asset-ref']) } : {}),
+      ...(args['seg-id'] !== undefined ? { segId: String(args['seg-id']) } : {}),
+      ...(args.offset !== undefined ? { offset: Number(args.offset) } : {}),
+      ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}),
+      ...(args['expected-state-hash'] !== undefined ? { expectedStateHash: String(args['expected-state-hash']) } : {}),
+      ...commonEditArgs(args),
+      ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
+    });
+  } else if (command === 'audit-materials') {
+    if (!args['project-id'] && !args['draft-dir'] && !args['draft-name']) {
+      throw new Error('one of --project-id, --draft-dir, or --draft-name is required');
+    }
+    const baselineManifest = args['baseline-manifest'] !== undefined
+      ? JSON.parse(readFileSync(resolve(String(args['baseline-manifest'])), 'utf8'))
+      : null;
+    out = await auditMaterials({
+      ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      mode: args.mode ? String(args.mode) : 'quick',
+      baselineManifest,
+      forceRehash: args['force-rehash'] === true,
+      skipFfprobe: args['skip-ffprobe'] === true,
+      ...(args.concurrency !== undefined ? { concurrency: Number(args.concurrency) } : {}),
+      ...(args['include-paths'] !== undefined ? { includePaths: listArg(args['include-paths']).map((p) => resolve(p)) } : {}),
+      ...commonEditArgs(args),
+      ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
+    });
+    if (args['manifest-out'] !== undefined) {
+      const mOut = resolve(String(args['manifest-out']));
+      writeFileSync(mOut, JSON.stringify(out.manifest, null, 2), 'utf8');
+      out.manifestOutPath = mOut;
+    }
+  } else if (command === 'plan-relink') {
+    if (!args['project-id'] && !args['draft-dir'] && !args['draft-name']) {
+      throw new Error('one of --project-id, --draft-dir, or --draft-name is required');
+    }
+    if (!args['search-roots']) throw new Error('--search-roots is required');
+    const baselineManifest = args['baseline-manifest'] !== undefined
+      ? JSON.parse(readFileSync(resolve(String(args['baseline-manifest'])), 'utf8'))
+      : null;
+    out = await planRelink({
+      ...(args['project-id'] !== undefined ? { projectId: String(args['project-id']) } : {}),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      ...(args['draft-name'] !== undefined ? { draftName: String(args['draft-name']) } : {}),
+      searchRoots: listArg(args['search-roots']).map((p) => resolve(p)),
+      ...(args['target-path'] !== undefined ? { targetPath: resolve(String(args['target-path'])) } : {}),
+      ...(args['target-asset-ref'] !== undefined ? { targetAssetRef: String(args['target-asset-ref']) } : {}),
+      ...(args['target-seg-ids'] !== undefined ? { targetSegIds: listArg(args['target-seg-ids']) } : {}),
+      baselineManifest,
+      ...(args['expected-sha256'] !== undefined ? { expectedSha256: String(args['expected-sha256']) } : {}),
+      ...(args['selected-candidate'] !== undefined ? { selectedCandidatePath: resolve(String(args['selected-candidate'])) } : {}),
+      ...commonEditArgs(args),
+      ...(args['project-id'] !== undefined && args['draft-dir'] === undefined ? { bridge: makeBridge(args) } : {}),
+    });
+  } else if (command === 'relink-material') {
+    if (!args['project-id']) throw new Error('--project-id is required');
+    if (!args['target-seg-ids']) throw new Error('--target-seg-ids is required');
+    if (!args['new-file']) throw new Error('--new-file is required');
+    if (!args['expected-sha256']) throw new Error('--expected-sha256 is required');
+    if (!args['expected-state-hash']) throw new Error('--expected-state-hash is required');
+    out = await relinkMaterial({
+      projectId: String(args['project-id']),
+      ...(args['draft-dir'] !== undefined ? { draftDir: resolve(String(args['draft-dir'])) } : {}),
+      targetSegIds: listArg(args['target-seg-ids']),
+      ...(args['old-asset-refs'] !== undefined ? { oldAssetRefs: listArg(args['old-asset-refs']) } : {}),
+      newFilePath: resolve(String(args['new-file'])),
+      expectedNewSha256: String(args['expected-sha256']),
+      expectedStateHash: String(args['expected-state-hash']),
+      ...(args['search-roots'] !== undefined ? { searchRoots: listArg(args['search-roots']).map((p) => resolve(p)) } : {}),
+      openAfter: args.open === true,
+      ...commonEditArgs(args),
+      bridge: makeBridge(args),
+    });
+  } else if (command === 'search-resources') {
+    if (!args.type) throw new Error('--type is required');
+    if (!args.keyword) throw new Error('--keyword is required');
+    out = await searchNativeResources({
+      type: String(args.type),
+      keyword: String(args.keyword),
+      limit: args.limit !== undefined ? Number(args.limit) : 5,
+      ...commonEditArgs(args),
     });
   } else if (command === 'preflight') {
     if (!args['project-id'] && !args['draft-dir'] && !args['draft-name']) {

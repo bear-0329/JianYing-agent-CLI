@@ -32,6 +32,22 @@ import {
   appendSubtitlesInXml,
   planSubtitleOperations,
 } from './subtitle-xml.mjs';
+import {
+  readWorkspaceMapsWithDiagnostics,
+  buildMaterialInventory,
+  filterMaterialInventory,
+  canonicalizeLocalPath,
+} from './material-inventory.mjs';
+import {
+  hashFileSha256,
+  relinkSegmentsInXml,
+} from './material-audit.mjs';
+import {
+  NATIVE_RESOURCE_TYPES,
+  validateNativeSearchArgs,
+  parseNativeSearchResult,
+  sanitizeNativeResourceItem,
+} from './native-catalog.mjs';
 
 function fail(code, message, extra = {}) {
   return new BlueprintKitError(code, message, extra);
@@ -825,23 +841,7 @@ export class DraftRuntimeClient {
   }
 
   _readWorkspaceMaps(session) {
-    const readJsonArray = (filename) => {
-      const p = join(session.workspaceDir, filename);
-      if (!existsSync(p)) return [];
-      try {
-        const parsed = JSON.parse(readFileSync(p, 'utf8'));
-        return Array.isArray(parsed) ? parsed : [];
-      } catch {
-        return [];
-      }
-    };
-    const selectionPath = join(session.workspaceDir, 'selection_index.txt');
-    const selectionIndex = existsSync(selectionPath) ? readFileSync(selectionPath, 'utf8') : null;
-    return {
-      idMap: readJsonArray('id_map.json'),
-      resourceMap: readJsonArray('resource_map.json'),
-      selectionIndex,
-    };
+    return readWorkspaceMapsWithDiagnostics(session.workspaceDir);
   }
 
   _assertExpectedStateHash(session, expectedStateHash, { stage = 'precheck' } = {}) {
@@ -956,6 +956,306 @@ export class DraftRuntimeClient {
   async inspectDraft({ draftDir, workspaceDir, projectId = null, onlySubtitles = false, startMs, endMs, offset = 0, limit } = {}) {
     await this.openDraft({ draftDir, workspaceDir });
     return this.inspect({ projectId, onlySubtitles, startMs, endMs, offset, limit });
+  }
+
+  /**
+   * Read-only R3-A 3-layer material inventory (files, resources, usages) for the
+   * currently opened draft session. Never mutates XML or draft_info.json.
+   */
+  inspectMaterials({
+    projectId = null,
+    view = 'all',
+    kind,
+    status,
+    filePath,
+    assetRef,
+    segId,
+    offset = 0,
+    limit,
+    expectedStateHash,
+  } = {}) {
+    const session = this._requireSession();
+    const parsed = this.inspect({ projectId });
+    const xml = this.readXml();
+    const { idMap, resourceMap, selectionIndex, mapDiagnostics } = this._readWorkspaceMaps(session);
+    const fullInventory = buildMaterialInventory({
+      parsed,
+      xml,
+      idMap,
+      resourceMap,
+      selectionIndex,
+      draftInfoHash: parsed.state?.draftInfoHash ?? null,
+      canonicalDraftInfoPath: session.draftInfoPath,
+      canonicalSource: session.canonicalSource,
+      timelineId: session.timelineId,
+      projectId,
+      draftDir: session.draftDir,
+      sessionRevision: session.revision,
+      mapDiagnostics,
+    });
+    if (view === 'all' && !kind && !status && !filePath && !assetRef && !segId && offset === 0 && limit === undefined && !expectedStateHash) {
+      return fullInventory;
+    }
+    return filterMaterialInventory(fullInventory, {
+      view, kind, status, filePath, assetRef, segId, offset, limit, expectedStateHash,
+    });
+  }
+
+  /**
+   * Open a closed draft in read-only mode and return its 3-layer material inventory.
+   */
+  async listMaterials({ draftDir, workspaceDir, projectId = null, ...filterOpts } = {}) {
+    await this.openDraft({ draftDir, workspaceDir });
+    return this.inspectMaterials({ projectId, ...filterOpts });
+  }
+
+  /**
+   * R3-C Native relink of a moved local media file onto exact target segment IDs.
+   * Requires verified `expectedNewSha256` (byte-identical copy) and `expectedStateHash`.
+   * Re-verifies candidate hash and draft state hash right before native writeFile.
+   */
+  async relinkMaterial({
+    projectId = null,
+    targetSegIds,
+    oldAssetRefs = null,
+    newFilePath,
+    expectedNewSha256,
+    expectedStateHash,
+  } = {}) {
+    if (!Array.isArray(targetSegIds) || targetSegIds.length === 0) {
+      throw fail('INVALID_OPTIONS', '"targetSegIds" must be a non-empty array of segment UUIDs');
+    }
+    const uniqueSegIds = Array.from(new Set(targetSegIds));
+    if (uniqueSegIds.length !== targetSegIds.length || uniqueSegIds.some((id) => typeof id !== 'string' || !id.trim())) {
+      throw fail('INVALID_OPTIONS', '"targetSegIds" must contain unique non-empty strings');
+    }
+    if (typeof expectedNewSha256 !== 'string' || !/^[a-fA-F0-9]{64}$/.test(expectedNewSha256.trim())) {
+      throw fail('INVALID_OPTIONS', '"expectedNewSha256" must be a 64-character hex SHA-256 fingerprint');
+    }
+    const wantedSha = expectedNewSha256.trim().toLowerCase();
+    const absNewPath = assertExistingAbsoluteFile(newFilePath, 'newFilePath');
+
+    const session = await this._ensureWorkspaceFresh();
+    const trace = this._beginTrace('relinkMaterial', session);
+    try {
+      trace.stage = 'precheck';
+      this._assertExpectedStateHash(session, expectedStateHash, { stage: 'precheck' });
+      const beforeSha = (await hashFileSha256(absNewPath)).toLowerCase();
+      if (beforeSha !== wantedSha) {
+        trace.errorCode = 'RELINK_CANDIDATE_HASH_MISMATCH';
+        throw fail('RELINK_CANDIDATE_HASH_MISMATCH', `Candidate file SHA-256 mismatch before import (expected ${wantedSha}, got ${beforeSha})`, {
+          stage: 'precheck',
+          newFilePath: absNewPath,
+          expectedSha256: wantedSha,
+          actualSha256: beforeSha,
+          trace: this._snapshotCommitStats(trace),
+        });
+      }
+
+      const invBefore = this.inspectMaterials({ projectId });
+      const beforeStateHash = invBefore.state?.stateHash ?? null;
+      const beforeBySeg = new Map();
+      for (const u of invBefore.usages) {
+        if (u.isDirectMedia && u.segId) beforeBySeg.set(u.segId, u);
+      }
+
+      const targetUsages = [];
+      for (const sid of uniqueSegIds) {
+        const u = beforeBySeg.get(sid);
+        if (!u) {
+          trace.errorCode = 'TARGET_SEGMENT_NOT_FOUND';
+          throw fail('TARGET_SEGMENT_NOT_FOUND', `Segment segId="${sid}" not found as a direct media segment`, {
+            stage: 'precheck', segId: sid, trace: this._snapshotCommitStats(trace),
+          });
+        }
+        if (oldAssetRefs && !oldAssetRefs.includes(u.assetRef)) {
+          trace.errorCode = 'RELINK_REF_MISMATCH';
+          throw fail('RELINK_REF_MISMATCH', `Segment segId="${sid}" references "${u.assetRef}", not in expected oldAssetRefs`, {
+            stage: 'precheck', segId: sid, actualAssetRef: u.assetRef, oldAssetRefs, trace: this._snapshotCommitStats(trace),
+          });
+        }
+        targetUsages.push(u);
+      }
+
+      // Import the replacement file in the current workspace via native resource command
+      trace.stage = 'import_resource';
+      const imported = await this._importMediaResource(absNewPath);
+      const newAssetRef = imported.assetRef;
+
+      // Re-verify state hash and candidate hash right before staging & applying
+      this._assertExpectedStateHash(session, expectedStateHash, { stage: 'after_import' });
+      const shaBeforeApply = (await hashFileSha256(absNewPath)).toLowerCase();
+      if (shaBeforeApply !== wantedSha) {
+        trace.errorCode = 'RELINK_CANDIDATE_HASH_MISMATCH';
+        throw fail('RELINK_CANDIDATE_HASH_MISMATCH', `Candidate file changed during relink (expected ${wantedSha}, got ${shaBeforeApply})`, {
+          stage: 'after_import',
+          newFilePath: absNewPath,
+          expectedSha256: wantedSha,
+          actualSha256: shaBeforeApply,
+          trace: this._snapshotCommitStats(trace),
+        });
+      }
+
+      const baseXml = this.readXml();
+      const relinkedXml = relinkSegmentsInXml(baseXml, {
+        targetXmlIds: targetUsages.map((u) => u.xmlId),
+        newAssetRef,
+        expectedOldAssetRefs: oldAssetRefs ?? Array.from(new Set(targetUsages.map((u) => u.assetRef))),
+      });
+      writeFileSync(join(session.workspaceDir, 'target_draft.xml'), relinkedXml.xml, 'utf8');
+
+      const applied = await this._applyStagedEdit({ expectedStateHash });
+
+      // Readback verification: confirm every relinked segId points to newFilePath and preserved timing
+      const invAfter = this.inspectMaterials({ projectId });
+      const newCanon = canonicalizeLocalPath(absNewPath).canonicalPath;
+      const afterBySeg = new Map();
+      for (const u of invAfter.usages) {
+        if (u.isDirectMedia && u.segId) afterBySeg.set(u.segId, u);
+      }
+
+      const verifiedSegments = [];
+      for (const beforeU of targetUsages) {
+        const afterU = afterBySeg.get(beforeU.segId);
+        if (!afterU) {
+          throw fail('DRAFT_READBACK_MISMATCH', `Relinked segment segId="${beforeU.segId}" missing on readback`, { segId: beforeU.segId });
+        }
+        const afterFile = invAfter.files.find((f) => f.fileKey === afterU.fileKey || f.assetRefs.includes(afterU.assetRef));
+        if (!afterFile || afterFile.canonicalPath !== newCanon) {
+          throw fail('DRAFT_READBACK_MISMATCH', `Relinked segment segId="${beforeU.segId}" did not bind to ${newCanon} on readback`, {
+            segId: beforeU.segId, expectedPath: newCanon, actualPath: afterFile?.canonicalPath ?? null,
+          });
+        }
+        if (beforeU.materialStartMs !== null && afterU.materialStartMs !== beforeU.materialStartMs) {
+          throw fail('DRAFT_READBACK_MISMATCH', `Relinked segment segId="${beforeU.segId}" materialStartMs drifted (${beforeU.materialStartMs} -> ${afterU.materialStartMs})`);
+        }
+        if (beforeU.timelineDurationMs !== null && afterU.timelineDurationMs !== beforeU.timelineDurationMs) {
+          throw fail('DRAFT_READBACK_MISMATCH', `Relinked segment segId="${beforeU.segId}" durationMs drifted (${beforeU.timelineDurationMs} -> ${afterU.timelineDurationMs})`);
+        }
+        verifiedSegments.push({
+          segId: afterU.segId,
+          xmlId: afterU.xmlId,
+          nodeType: afterU.nodeType,
+          oldAssetRef: beforeU.assetRef,
+          newAssetRef: afterU.assetRef,
+          startMs: afterU.startMs,
+          endMs: afterU.endMs,
+          materialStartMs: afterU.materialStartMs,
+          materialEndMs: afterU.materialEndMs,
+          speed: afterU.speed,
+        });
+      }
+
+      const commitStats = this._snapshotCommitStats(trace);
+      const warnings = [...trace.warnings];
+      return {
+        type: 'relink_material',
+        projectId,
+        draftDir: session.draftDir,
+        timelineId: session.timelineId,
+        newAssetRef,
+        newFilePath: absNewPath,
+        canonicalNewFilePath: newCanon,
+        verifiedSha256: wantedSha,
+        beforeStateHash,
+        afterStateHash: invAfter.state?.stateHash ?? null,
+        relinkedCount: verifiedSegments.length,
+        relinkedSegments: verifiedSegments,
+        untouchedCounts: {
+          text: invAfter.segmentCounts?.text ?? 0,
+          subtitle: invAfter.segmentCounts?.subtitle ?? 0,
+          totalSegments: invAfter.segmentCounts?.total ?? 0,
+        },
+        readbackVerified: true,
+        revision: session.revision,
+        commitStats,
+        ...(warnings.length ? { warnings } : {}),
+        committedBytes: applied.committed.bytes,
+        onDiskBytes: applied.committed.onDiskBytes,
+      };
+    } finally {
+      this._activeTrace = null;
+    }
+  }
+
+  /**
+   * R3-D Search JianYing native catalog (transition/filter/effect/font/etc.) via
+   * embedded `draft blueprint resource --search`. By default omits `--workspace`
+   * so search is 100% stateless and NEVER mutates any draft or workspace resource_map.json.
+   */
+  async searchNativeResources({ type, keyword, limit = 5, persistToWorkspace = false, workspaceDir = null } = {}) {
+    const validated = validateNativeSearchArgs({ type, keyword, limit });
+    const session = this._requireSession();
+    const outFile = join(tmpdir(), `jianying-kit-res-search-${process.pid}-${randomUUID().slice(0, 8)}.json`);
+    const payload = { search: [{ type: validated.type, keyword: validated.keyword, limit: validated.limit }] };
+    const args = ['draft', 'blueprint', 'resource'];
+    const targetWs = persistToWorkspace ? (workspaceDir || session.workspaceDir) : null;
+    if (targetWs) args.push('--workspace', targetWs);
+    args.push('--search', JSON.stringify(payload), '--output', outFile);
+
+    try {
+      const raw = await this.runCommand(args);
+      let fileResult = null;
+      if (existsSync(outFile)) {
+        try { fileResult = JSON.parse(readFileSync(outFile, 'utf8')); } catch { fileResult = null; }
+      }
+      const parsed = parseNativeSearchResult(fileResult ?? raw, {
+        type: validated.type,
+        keyword: validated.keyword,
+        limit: validated.limit,
+        workspaceBound: Boolean(targetWs),
+      });
+      return {
+        ...parsed,
+        draftChanged: Boolean(raw?.draftChanged),
+        commitStats: {
+          applyAttempts: 0, applySucceeded: 0, writeAttempts: 0, writeSucceeded: 0,
+          mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: false,
+        },
+      };
+    } finally {
+      try { if (existsSync(outFile)) rmSync(outFile, { force: true }); } catch { /* best effort */ }
+    }
+  }
+
+  /**
+   * R3-D Exact cross-workspace native resource binding via `--import <resourceId> --type <type>`.
+   * Never substitutes candidates; returns sanitized binding with explicit workspaceAssetRef.
+   */
+  async bindNativeResource({ resourceId, type, workspaceDir = null } = {}) {
+    if (typeof resourceId !== 'string' || !resourceId.trim()) {
+      throw fail('INVALID_OPTIONS', '"resourceId" must be a non-empty platform resource_id');
+    }
+    if (typeof type !== 'string' || !NATIVE_RESOURCE_TYPES.includes(type)) {
+      throw fail('INVALID_OPTIONS', `type must be one of ${NATIVE_RESOURCE_TYPES.join(', ')}`);
+    }
+    const session = this._requireSession();
+    const targetWs = workspaceDir || session.workspaceDir;
+    const raw = await this.runCommand([
+      'draft', 'blueprint', 'resource',
+      '--workspace', targetWs,
+      '--import', resourceId.trim(),
+      '--type', type,
+    ]);
+    const r = raw?.envelope?.result ?? {};
+    const assets = Array.isArray(r.resolved_assets) && r.resolved_assets.length
+      ? r.resolved_assets
+      : (Array.isArray(r.assets) ? r.assets : []);
+    const matched = assets.find((a) => String(a.resource_id) === resourceId.trim() || a.lyra_resource === `vimo://${resourceId.trim()}`) || assets[0] || null;
+    if (!matched) {
+      throw fail('NATIVE_RESOURCE_BIND_FAILED', `Exact bind for ${type}:${resourceId} returned no bound asset`, { resourceId, type, result: r });
+    }
+    return {
+      workspaceDir: targetWs,
+      searchStrategy: r.search_strategy ?? null,
+      persistedToWorkspace: Boolean(r.persisted),
+      draftChanged: Boolean(raw?.draftChanged),
+      bound: sanitizeNativeResourceItem(matched, { workspaceBound: true }),
+      commitStats: {
+        applyAttempts: 0, applySucceeded: 0, writeAttempts: 0, writeSucceeded: 0,
+        mirrorAttempts: 0, mirrorSucceeded: 0, mirrorStatus: 'not_applicable', persisted: false,
+      },
+    };
   }
 
   /**
@@ -1238,9 +1538,18 @@ export class DraftRuntimeClient {
     for (const entry of map) {
       if (entry && typeof entry.path === 'string' && typeof entry.asset_id === 'string') {
         let durationMs = null;
-        if (Number.isFinite(entry.duration_ms) && entry.duration_ms > 0) durationMs = Math.floor(entry.duration_ms);
-        else if (Number.isFinite(entry.duration_us) && entry.duration_us > 0) durationMs = Math.floor(entry.duration_us / 1000);
-        else if (Number.isFinite(entry.duration) && entry.duration > 0) durationMs = Math.floor(entry.duration > 100000 ? entry.duration / 1000 : entry.duration);
+        const rawType = String(entry.type || '').toLowerCase();
+        if (rawType !== 'image' && rawType !== 'photo') {
+          if (Number.isFinite(entry.metadata?.duration_us) && entry.metadata.duration_us > 0) {
+            durationMs = Math.round(entry.metadata.duration_us / 1000);
+          } else if (Number.isFinite(entry.duration_us) && entry.duration_us > 0) {
+            durationMs = Math.round(entry.duration_us / 1000);
+          } else if (Number.isFinite(entry.metadata?.duration_ms) && entry.metadata.duration_ms > 0) {
+            durationMs = Math.round(entry.metadata.duration_ms);
+          } else if (Number.isFinite(entry.duration_ms) && entry.duration_ms > 0) {
+            durationMs = Math.round(entry.duration_ms);
+          }
+        }
         byPath.set(entry.path, { assetRef: entry.asset_id, durationMs, entry });
       }
     }

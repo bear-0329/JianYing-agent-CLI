@@ -12,10 +12,16 @@ import { NativeBridgeClient } from './native-bridge.mjs';
 import {
   inspectDraft,
   preflightDraftOperations,
+  listMaterials,
+  auditMaterials,
+  planRelink,
+  relinkMaterial,
+  searchNativeResources,
   validateOperations,
   runDirectEditTask,
   runDirectCreateEditAndExport,
 } from './external-workflow.mjs';
+import { NATIVE_RESOURCE_TYPES } from './native-catalog.mjs';
 
 export const SERVER_NAME = 'jianying-mcp';
 export const SERVER_VERSION = '0.4.0';
@@ -28,13 +34,13 @@ export const EXPORT_OUTPUTS = ['video', 'audio', 'gif', 'subtitle'];
 
 const SERVER_INSTRUCTIONS = [
   'JianYing Agent CLI MCP server (macOS + JianYing Pro 12 running).',
-  'Tools operate on real JianYing drafts (6 tools): jianying_create_draft, jianying_inspect_draft, jianying_get_preview_state, jianying_edit_task,',
-  'jianying_export, jianying_run_create_edit_and_export.',
-  'Use jianying_inspect_draft (read-only, no UI switch, no writes) to read segments, segId locators, and canonical stateHash before targeted edits.',
+  'Tools operate on real JianYing drafts (11 tools): jianying_create_draft, jianying_inspect_draft, jianying_get_preview_state, jianying_edit_task,',
+  'jianying_export, jianying_run_create_edit_and_export, jianying_list_materials, jianying_audit_materials, jianying_plan_relink, jianying_relink_material, jianying_search_native_resources.',
+  'Use jianying_inspect_draft / jianying_list_materials (read-only, no UI switch, no writes) to read segments, material relations, segId locators, and canonical stateHash before targeted edits or relinks.',
   'Editing is done by YOUR agent: jianying_edit_task / jianying_run_create_edit_and_export apply 12 structured operation types',
   '(set_canvas, add_video, add_audio, add_image, add_text, update_text, import_subtitles, update_subtitle, shift_subtitles, delete_subtitles, replace_subtitles, set_subtitle_style) directly through the local native videoeditor-service runtime. They do NOT call',
   'POST /editor/task or the built-in Studio Agent and consume no JianYing agent credits or LLM quota.',
-  'Direct editing requires the target draft to be closed in the editor; the workflow opens it afterwards for preview/export.',
+  'Direct editing and relinking require the target draft to be closed in the editor.',
   'All tool results are JSON text content: {ok:true,...} on success, or isError:true with {ok:false,code,message}.',
   'All file and output directory paths must be absolute. BlueprintKit/lyra-cli shadow tools are intentionally not exposed.',
 ].join(' ');
@@ -574,6 +580,225 @@ export const TOOL_DEFINITIONS = [
           name, draftId, operations, exportOptions, bridge: client,
           runtimeFactory: context.runtimeFactory, runtimeOptions: context.runtimeOptions,
           draftsRoot: context.workflowOptions?.draftsRoot,
+        });
+      } catch (error) {
+        throw mapToolArgumentError(error);
+      }
+    },
+  },
+  {
+    name: 'jianying_list_materials',
+    description: '只读查询真实草稿的三层素材关系（本地文件层、工程资源层、时间线片段使用层及源区间并集），支持按类别/状态/文件路径/assetRef/segId 过滤与分页；零写入、不切换剪映 UI。 / Read-only 3-layer material inventory (files, resources, usages & source interval unions) with filtering and pagination. Performs zero writes and never opens/switches JianYing UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: PROJECT_ID_SCHEMA,
+        view: s('返回视图（all|files|resources|usages，默认 all）。 / Inventory view.', { type: 'string', enum: ['all', 'files', 'resources', 'usages'], default: 'all' }),
+        kind: s('可选：按素材类别过滤（video|image|audio|transition|filter|effect|font|template|other）。 / Filter by normalized kind.', { type: 'string', minLength: 1 }),
+        status: s('可选：按引用状态过滤（referenced|unreferenced）。 / Filter by reference status.', { type: 'string', enum: ['referenced', 'unreferenced'] }),
+        filePath: s('可选：按绝对本地文件路径查询关联片段与源区间。 / Filter by absolute local file path.', { type: 'string', pattern: '^/' }),
+        assetRef: s('可选：按工作区 assetRef 过滤。 / Filter by workspace assetRef.', { type: 'string', minLength: 1 }),
+        segId: s('可选：按片段 segId 过滤。 / Filter by segment segId.', { type: 'string', minLength: 1 }),
+        offset: s('可选：分页起始偏移（默认 0）。 / Pagination offset.', { type: 'integer', minimum: 0, default: 0 }),
+        limit: s('可选：单页最多返回条数（1–500）。 / Page size (1–500).', { type: 'integer', minimum: 1, maximum: 500 }),
+        expectedStateHash: s('可选：跨页一致性校验摘要；变化时返回 staleStateWarning。 / Optional stateHash to detect draft drift across pages.', { type: 'string', minLength: 1 }),
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['projectId', 'view', 'kind', 'status', 'filePath', 'assetRef', 'segId', 'offset', 'limit', 'expectedStateHash']);
+      const projectId = requireString(args, 'projectId');
+      const view = optionalEnum(args, 'view', ['all', 'files', 'resources', 'usages']) ?? 'all';
+      const kind = optionalString(args, 'kind');
+      const status = optionalEnum(args, 'status', ['referenced', 'unreferenced']);
+      const filePath = args.filePath !== undefined ? requireAbsolutePath(args, 'filePath') : undefined;
+      const assetRef = optionalString(args, 'assetRef');
+      const segId = optionalString(args, 'segId');
+      const offset = optionalInteger(args, 'offset', { min: 0 }) ?? 0;
+      const limit = optionalInteger(args, 'limit', { min: 1 });
+      if (limit !== undefined && limit > 500) throw invalidArguments('"limit" must be <= 500');
+      const expectedStateHash = optionalString(args, 'expectedStateHash');
+      try {
+        return await listMaterials({
+          projectId, view, kind, status, filePath, assetRef, segId, offset, limit, expectedStateHash,
+          bridge: client,
+          runtimeFactory: context.runtimeFactory,
+          runtimeOptions: context.runtimeOptions,
+          draftsRoot: context.workflowOptions?.draftsRoot,
+        });
+      } catch (error) {
+        throw mapToolArgumentError(error);
+      }
+    },
+  },
+  {
+    name: 'jianying_audit_materials',
+    description: '只读检查草稿素材健康状态（可读/缺失/无权限/卷离线/内容变化/未解析引用）与重复内容分析。默认 quick 模式仅做 stat，不计算大视频摘要；显式传 mode="deep" 才执行 SHA-256 与 FFprobe。只报告，不删除或移动任何文件。 / Read-only material health & deduplication audit. Quick mode (default) is stat-only; deep mode computes SHA-256 + FFprobe. Never deletes or moves files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: PROJECT_ID_SCHEMA,
+        mode: s('扫描模式：quick（默认，仅 stat）或 deep（显式计算 SHA-256 + FFprobe）。 / Scan mode: quick (default) or deep.', { type: 'string', enum: ['quick', 'deep'], default: 'quick' }),
+        baselineManifest: s('可选：上次导出的素材清单对象，用于增量缓存与内容变化比对。 / Optional baseline manifest object for incremental cache & change detection.', { type: 'object' }),
+        forceRehash: s('可选：deep 模式下强制重新计算摘要（默认 false）。 / Force rehash in deep mode.', { type: 'boolean', default: false }),
+        skipFfprobe: s('可选：deep 模式下跳过 FFprobe（默认 false）。 / Skip FFprobe in deep mode.', { type: 'boolean', default: false }),
+        concurrency: s('可选：并发探测上限（1–16，默认 4）。 / Max concurrent file probes (1–16).', { type: 'integer', minimum: 1, maximum: 16, default: 4 }),
+      },
+      required: ['projectId'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['projectId', 'mode', 'baselineManifest', 'forceRehash', 'skipFfprobe', 'concurrency']);
+      const projectId = requireString(args, 'projectId');
+      const mode = optionalEnum(args, 'mode', ['quick', 'deep']) ?? 'quick';
+      const forceRehash = optionalBoolean(args, 'forceRehash') ?? false;
+      const skipFfprobe = optionalBoolean(args, 'skipFfprobe') ?? false;
+      const concurrency = optionalInteger(args, 'concurrency', { min: 1 }) ?? 4;
+      if (concurrency > 16) throw invalidArguments('"concurrency" must be <= 16');
+      if (args.baselineManifest !== undefined && (!args.baselineManifest || typeof args.baselineManifest !== 'object' || Array.isArray(args.baselineManifest))) {
+        throw invalidArguments('"baselineManifest" must be an object when provided');
+      }
+      try {
+        return await auditMaterials({
+          projectId, mode, baselineManifest: args.baselineManifest ?? null, forceRehash, skipFfprobe, concurrency,
+          bridge: client,
+          runtimeFactory: context.runtimeFactory,
+          runtimeOptions: context.runtimeOptions,
+          draftsRoot: context.workflowOptions?.draftsRoot,
+        });
+      } catch (error) {
+        throw mapToolArgumentError(error);
+      }
+    },
+  },
+  {
+    name: 'jianying_plan_relink',
+    description: '只读查找已移动素材的字节一致候选并生成重新关联计划（dryRun:true，零写入）。只在指定 searchRoots 目录内递归查找，按 SHA-256 严格区分同名误判与多副本歧义，返回受影响 segIds 与源区间。 / Read-only candidate search and relink planner (dryRun:true, zero writes) restricted to searchRoots with SHA-256 verification.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: PROJECT_ID_SCHEMA,
+        searchRoots: s('必填：允许扫描的绝对目录路径数组。 / Required array of absolute directories to search.', { type: 'array', items: { type: 'string', pattern: '^/' }, minItems: 1, maxItems: 20 }),
+        targetPath: s('可选：待找回素材的原绝对路径。 / Original absolute path of target material.', { type: 'string', pattern: '^/' }),
+        targetAssetRef: s('可选：待找回素材的 assetRef。 / Workspace assetRef of target material.', { type: 'string', minLength: 1 }),
+        targetSegIds: s('可选：限定计划的片段 segId 数组。 / Specific target segment UUIDs.', { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 }),
+        baselineManifest: s('可选：包含原文件 SHA-256 的基线清单对象。 / Baseline manifest containing original SHA-256.', { type: 'object' }),
+        expectedSha256: s('可选：直接指定原文件 64 位 SHA-256 摘要。 / Expected 64-hex SHA-256 of the moved file.', { type: 'string', minLength: 64, maxLength: 64 }),
+        selectedCandidatePath: s('可选：多副本一致时显式选定的候选绝对路径。 / Explicit candidate path when multiple exact copies exist.', { type: 'string', pattern: '^/' }),
+        maxDepth: s('可选：最大递归深度（默认 6）。 / Max directory recursion depth.', { type: 'integer', minimum: 0, maximum: 20, default: 6 }),
+      },
+      required: ['projectId', 'searchRoots'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['projectId', 'searchRoots', 'targetPath', 'targetAssetRef', 'targetSegIds', 'baselineManifest', 'expectedSha256', 'selectedCandidatePath', 'maxDepth']);
+      const projectId = requireString(args, 'projectId');
+      if (!Array.isArray(args.searchRoots) || args.searchRoots.length === 0 || args.searchRoots.some((p) => typeof p !== 'string' || !isAbsolute(p))) {
+        throw invalidArguments('"searchRoots" must be a non-empty array of absolute paths');
+      }
+      const targetPath = args.targetPath !== undefined ? requireAbsolutePath(args, 'targetPath') : undefined;
+      const targetAssetRef = optionalString(args, 'targetAssetRef');
+      const targetSegIds = args.targetSegIds;
+      if (targetSegIds !== undefined && (!Array.isArray(targetSegIds) || targetSegIds.length === 0 || targetSegIds.some((id) => typeof id !== 'string' || !id.trim()))) {
+        throw invalidArguments('"targetSegIds" must be a non-empty array of strings');
+      }
+      const expectedSha256 = optionalString(args, 'expectedSha256');
+      const selectedCandidatePath = args.selectedCandidatePath !== undefined ? requireAbsolutePath(args, 'selectedCandidatePath') : undefined;
+      const maxDepth = optionalInteger(args, 'maxDepth', { min: 0 }) ?? 6;
+      try {
+        return await planRelink({
+          projectId, searchRoots: args.searchRoots, targetPath, targetAssetRef, targetSegIds,
+          baselineManifest: args.baselineManifest ?? null, expectedSha256, selectedCandidatePath, maxDepth,
+          bridge: client,
+          runtimeFactory: context.runtimeFactory,
+          runtimeOptions: context.runtimeOptions,
+          draftsRoot: context.workflowOptions?.draftsRoot,
+        });
+      } catch (error) {
+        throw mapToolArgumentError(error);
+      }
+    },
+  },
+  {
+    name: 'jianying_relink_material',
+    description: '对已关闭草稿执行原生本地素材重新关联（写入操作）：必须显式提供 targetSegIds、候选绝对路径 newFilePath、64 位 SHA-256 摘要 expectedNewSha256 与当前草稿 expectedStateHash；保留原裁切/入点/速度/音量与未选字幕标题，落盘后回读校验。默认 openAfter=false。 / Native media relink on a closed draft. Requires explicit targetSegIds, newFilePath, verified expectedNewSha256, and expectedStateHash. Defaults to openAfter=false.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        projectId: PROJECT_ID_SCHEMA,
+        targetSegIds: s('必填：要改绑的精确片段 segId 数组。 / Exact target segment UUIDs to relink.', { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 }),
+        oldAssetRefs: s('可选：校验旧 assetRef 白名单。 / Optional expected old assetRef allowlist.', { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1 }),
+        newFilePath: s('必填：已核验的候选素材绝对路径。 / Verified replacement file absolute path.', { type: 'string', pattern: '^/' }),
+        expectedNewSha256: s('必填：候选文件的 64 位 SHA-256 指纹（落盘前二次复核）。 / Required 64-hex SHA-256 fingerprint re-verified before commit.', { type: 'string', minLength: 64, maxLength: 64 }),
+        expectedStateHash: s('必填：草稿当前主文件 stateHash，过期立即零写入拒绝。 / Required current draft stateHash.', { type: 'string', minLength: 1 }),
+        searchRoots: s('可选：限制候选文件必须位于这些绝对目录内。 / Optional allowed searchRoots boundary.', { type: 'array', items: { type: 'string', pattern: '^/' }, minItems: 1 }),
+        openAfter: s('可选：落盘后是否在剪映打开草稿（默认 false）。 / Open draft in JianYing after relink (default false).', { type: 'boolean', default: false }),
+      },
+      required: ['projectId', 'targetSegIds', 'newFilePath', 'expectedNewSha256', 'expectedStateHash'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['projectId', 'targetSegIds', 'oldAssetRefs', 'newFilePath', 'expectedNewSha256', 'expectedStateHash', 'searchRoots', 'openAfter']);
+      const projectId = requireString(args, 'projectId');
+      if (!Array.isArray(args.targetSegIds) || args.targetSegIds.length === 0 || args.targetSegIds.some((id) => typeof id !== 'string' || !id.trim())) {
+        throw invalidArguments('"targetSegIds" must be a non-empty array of segment UUIDs');
+      }
+      const newFilePath = requireAbsolutePath(args, 'newFilePath');
+      const expectedNewSha256 = requireString(args, 'expectedNewSha256');
+      const expectedStateHash = requireString(args, 'expectedStateHash');
+      const openAfter = optionalBoolean(args, 'openAfter') ?? false;
+      try {
+        return await relinkMaterial({
+          projectId,
+          targetSegIds: args.targetSegIds,
+          oldAssetRefs: args.oldAssetRefs ?? null,
+          newFilePath,
+          expectedNewSha256,
+          expectedStateHash,
+          searchRoots: args.searchRoots ?? null,
+          openAfter,
+          bridge: client,
+          runtimeFactory: context.runtimeFactory,
+          runtimeOptions: context.runtimeOptions,
+          draftsRoot: context.workflowOptions?.draftsRoot,
+        });
+      } catch (error) {
+        throw mapToolArgumentError(error);
+      }
+    },
+  },
+  {
+    name: 'jianying_search_native_resources',
+    description: '只读检索剪映原生资源库（转场 transition / 滤镜 filter / 特效 effect / 字体 font 等），使用隔离会话且默认不写入任何草稿或工作区；返回脱敏候选列表、真实平台 resource_id、滑杆参数声明与精确/疑似兜底标记。 / Read-only stateless search of JianYing native resource catalog (transition/filter/effect/font/etc.). Returns sanitized candidates with platform resource_id, sliderParams, and fallback detection.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: s('必填：原生资源类型。 / Native resource type.', { type: 'string', enum: [...NATIVE_RESOURCE_TYPES] }),
+        keyword: s('必填：检索关键词（如“叠化”“黑白”“模糊”“黑体”）。 / Search keyword.', { type: 'string', minLength: 1 }),
+        limit: s('可选：最多返回条数（1–20，默认 5）。 / Maximum results (1–20, default 5).', { type: 'integer', minimum: 1, maximum: 20, default: 5 }),
+      },
+      required: ['type', 'keyword'],
+      additionalProperties: false,
+    },
+    async handler(args, client, context = {}) {
+      assertArgsObject(args);
+      rejectUnknownArguments(args, ['type', 'keyword', 'limit']);
+      const type = optionalEnum(args, 'type', NATIVE_RESOURCE_TYPES);
+      if (!type) throw invalidArguments(`"type" is required and must be one of: ${NATIVE_RESOURCE_TYPES.join(', ')}`);
+      const keyword = requireString(args, 'keyword');
+      const limit = optionalInteger(args, 'limit', { min: 1 }) ?? 5;
+      if (limit > 20) throw invalidArguments('"limit" must be <= 20');
+      try {
+        return await searchNativeResources({
+          type, keyword, limit,
+          bridge: client,
+          runtimeFactory: context.runtimeFactory,
+          runtimeOptions: context.runtimeOptions,
         });
       } catch (error) {
         throw mapToolArgumentError(error);

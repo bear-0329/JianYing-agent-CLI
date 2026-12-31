@@ -144,7 +144,7 @@ test('ping returns an empty result', async () => {
   assert.deepEqual(res, { jsonrpc: '2.0', id: 'p-1', result: {} });
 });
 
-test('tools/list exposes exactly the six stable real-draft tools with complete schemas', async () => {
+test('tools/list exposes all eleven real-draft tools (6 R1/R2 + 5 R3) with complete schemas', async () => {
   const handle = createMcpHandler({ client: new FakeClient() });
   const res = await handle({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const names = res.result.tools.map((t) => t.name);
@@ -155,8 +155,13 @@ test('tools/list exposes exactly the six stable real-draft tools with complete s
     'jianying_edit_task',
     'jianying_export',
     'jianying_run_create_edit_and_export',
+    'jianying_list_materials',
+    'jianying_audit_materials',
+    'jianying_plan_relink',
+    'jianying_relink_material',
+    'jianying_search_native_resources',
   ]);
-  assert.equal(MCP_TOOLS.length, 6);
+  assert.equal(MCP_TOOLS.length, 11);
   assert.equal(names.some((n) => /blueprint|add_text|lyra/i.test(n)), false, 'shadow-only blueprint tools must not be exposed');
   const byName = Object.fromEntries(res.result.tools.map((t) => [t.name, t]));
   for (const tool of res.result.tools) {
@@ -492,6 +497,7 @@ test('stdio child process: stdout contains only valid JSON-RPC 2.0 messages and 
   assert.equal(byId['1'].result.serverInfo.version, '0.4.0');
   assert.deepEqual(byId['2'].result.tools.map((t) => t.name), [
     'jianying_create_draft', 'jianying_inspect_draft', 'jianying_get_preview_state', 'jianying_edit_task', 'jianying_export', 'jianying_run_create_edit_and_export',
+    'jianying_list_materials', 'jianying_audit_materials', 'jianying_plan_relink', 'jianying_relink_material', 'jianying_search_native_resources',
   ]);
   assert.deepEqual(byId['3'].result, {});
   assert.equal(byId['null'].error.code, -32700);
