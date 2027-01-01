@@ -255,12 +255,12 @@ Auxiliary shadow blueprint commands (`prepare`, `add-text`, `import-asset`, `add
 ## Tests
 
 ```bash
-npm test   # 13 test files, 131 tests; locally 129 passed and 2 skipped when historical samples are absent (JianYing does not need to be running)
+npm test   # 13 test files, 131 tests passing (JianYing does not need to be running)
 ```
 
-- `test/draft-xml.test.mjs` (5; 4 passed / 1 skipped here): read-only XML parse, `stateHash`, text-target disambiguation, `update_text` rewrite.
+- `test/draft-xml.test.mjs` (5): read-only XML parse, `stateHash`, text-target disambiguation, `update_text` rewrite. The historical `poc-blueprint2` sample test depends on the `jianying-mcp-recon` directory outside this repository.
 - `test/subtitle-r2.test.mjs` (8): SRT parse/serialize and native subtitle import/edit/shift/delete/replace/style, including the 600-cue boundary.
-- `test/material-r3.test.mjs` (9; 8 passed / 1 skipped here): 3-layer inventory, audit/dedup, relink plan/execute, catalog search and exact bind.
+- `test/material-r3.test.mjs` (9): 3-layer inventory, audit/dedup, relink plan/execute, catalog search and exact bind. The historical E1/E2 sample test depends on the `jianying-mcp-recon` directory outside this repository.
 - `test/transition-r4-a0.test.mjs` (6): 19-digit platform IDs, availability status, exact bind, negative cases with zero writes.
 - `test/transition-r4.test.mjs` (6): native transition parse/mutate, cutpoint planning, mixed-batch commit, fault injection.
 - `test/r5-closeout.test.mjs` (2): request-level `expectedStateHash` guards and full transition cutpoint readback.

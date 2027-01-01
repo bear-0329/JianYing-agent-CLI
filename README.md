@@ -437,12 +437,12 @@ const readback = await kit.readNative('local://my-draft');
 ## 测试
 
 ```bash
-npm test   # 13 个测试文件、131 项；本机 129 项通过、2 项因缺少历史样本跳过（无需启动剪映）
+npm test   # 13 个测试文件、131 项全部通过（无需启动剪映，含 R6-0 守卫与 R6 归档/校验/恢复/对比测试）
 ```
 
-- `test/draft-xml.test.mjs`（5 项，本机 4 通过 / 1 跳过）：只读 blueprint XML 解析、`stateHash`、定点文字目标消歧与 `update_text` XML 改写；历史 `poc-blueprint2` 样本缺失时跳过。
+- `test/draft-xml.test.mjs`（5 项）：只读 blueprint XML 解析、`stateHash`、定点文字目标消歧与 `update_text` XML 改写。其中历史 `poc-blueprint2` 样本测试依赖仓库外的 `jianying-mcp-recon` 目录。
 - `test/subtitle-r2.test.mjs`（8 项）：SRT 解析/序列化、原生 `<subtitle>` XML、批量导入/修改/平移/删除/替换/样式，以及 600 条规模边界。
-- `test/material-r3.test.mjs`（9 项，本机 8 通过 / 1 跳过）：三层素材清单、健康检查与去重、改绑计划/执行、原生资源检索与精确绑定；历史 E1/E2 证据目录缺失时跳过。
+- `test/material-r3.test.mjs`（9 项）：三层素材清单、健康检查与去重、改绑计划/执行、原生资源检索与精确绑定。其中历史 E1/E2 样本测试依赖仓库外的 `jianying-mcp-recon` 目录。
 - `test/transition-r4-a0.test.mjs`（6 项）：19 位平台资源 ID 字符串校验、`availabilityStatus` 不凭 ID 宣称可用、精确绑定与负例零写入。
 - `test/transition-r4.test.mjs`（6 项）：原生 `<transition>` 解析/改写、切点规划、混合批次提交与故障注入。
 - `test/r5-closeout.test.mjs`（2 项）：R5-0.1 请求级 `expectedStateHash` 守卫，以及 R5-0.2 转场切点全量回读校验。
