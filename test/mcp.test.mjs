@@ -107,10 +107,10 @@ function parseText(result) {
   return JSON.parse(result.content[0].text);
 }
 
-test('mcp server version matches package.json 0.4.0', () => {
+test('mcp server version matches package.json 0.5.0', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.4.0');
-  assert.equal(SERVER_VERSION, '0.4.0');
+  assert.equal(pkg.version, '0.5.0');
+  assert.equal(SERVER_VERSION, '0.5.0');
   assert.equal(SERVER_NAME, 'jianying-mcp');
   assert.equal(pkg.bin['jianying-mcp'], 'src/mcp.mjs');
   assert.equal(pkg.exports['./mcp'], './src/mcp.mjs');
@@ -123,7 +123,7 @@ test('initialize negotiates protocol version and advertises tools capability', a
   assert.equal(res.id, 1);
   assert.equal(res.result.protocolVersion, '2024-11-05');
   assert.deepEqual(res.result.capabilities, { tools: { listChanged: false } });
-  assert.deepEqual(res.result.serverInfo, { name: 'jianying-mcp', version: '0.4.0' });
+  assert.deepEqual(res.result.serverInfo, { name: 'jianying-mcp', version: '0.5.0' });
   assert.equal(typeof res.result.instructions, 'string');
   assert.match(res.result.instructions, /videoeditor-service/);
   assert.match(res.result.instructions, /not call|NOT call|does NOT call/);
@@ -504,7 +504,7 @@ test('stdio child process: stdout contains only valid JSON-RPC 2.0 messages and 
   const byId = Object.fromEntries(messages.map((m) => [String(m.id), m]));
   assert.equal(byId['1'].result.protocolVersion, '2024-11-05');
   assert.equal(byId['1'].result.serverInfo.name, 'jianying-mcp');
-  assert.equal(byId['1'].result.serverInfo.version, '0.4.0');
+  assert.equal(byId['1'].result.serverInfo.version, '0.5.0');
   assert.deepEqual(byId['2'].result.tools.map((t) => t.name), [
     'jianying_create_draft', 'jianying_inspect_draft', 'jianying_get_preview_state', 'jianying_edit_task', 'jianying_export', 'jianying_run_create_edit_and_export',
     'jianying_list_materials', 'jianying_audit_materials', 'jianying_plan_relink', 'jianying_relink_material', 'jianying_search_native_resources',

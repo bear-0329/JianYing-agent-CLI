@@ -30,7 +30,7 @@ import {
 import { NATIVE_RESOURCE_TYPES } from './native-catalog.mjs';
 
 export const SERVER_NAME = 'jianying-mcp';
-export const SERVER_VERSION = '0.4.0';
+export const SERVER_VERSION = '0.5.0';
 export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 export const EXPORT_RESOLUTIONS = ['original', '480P', '720P', '1080P', '2K', '4K', '8K'];

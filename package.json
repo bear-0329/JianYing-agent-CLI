@@ -1,6 +1,6 @@
 {
   "name": "jianying-blueprint-kit",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "description": "JianYing Pro 12 automation kernel + thin CLI + stdio MCP server: direct external-agent draft editing via the native videoeditor-service runtime (no built-in agent/credits), guarded lyra blueprint templates, and native bridge export.",
   "main": "src/index.mjs",

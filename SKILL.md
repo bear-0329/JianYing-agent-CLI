@@ -3,7 +3,7 @@ name: jianying-blueprint-kit
 description: 驱动 macOS 剪映专业版（JianYing Pro 12，实测构建 13700）自动化建草稿、真实落盘编辑与导出 MP4。默认且推荐的编辑路径是外部 Agent 直接驱动剪映本地 videoeditor-service 原生运行时（DraftRuntimeClient + external-workflow，不调用内置 Studio Agent、不消耗 Agent 积分/模型）；NativeBridgeClient 负责建草稿/打开/预览/导出（其内置 Studio Agent 方法仅作兼容保留）；BlueprintKit 为需要授权 shell 的 lyra shadow 蓝图护栏/模板层。另提供零依赖标准 MCP stdio Server（jianying-mcp）与薄 CLI。需要 Node ≥18.17、安装剪映 Pro 12。
 ---
 
-# jianying-blueprint-kit — 给 AI 执行者的操作手册（v0.4.0）
+# jianying-blueprint-kit — 给 AI 执行者的操作手册（v0.5.0）
 
 ## 何时使用哪个模块
 
@@ -32,12 +32,12 @@ description: 驱动 macOS 剪映专业版（JianYing Pro 12，实测构建 13700
 
 ```bash
 # 从分发包全局安装 CLI 与 MCP Server（提供 jianying-blueprint-kit 与 jianying-mcp 命令）
-npm install -g ./jianying-blueprint-kit-0.4.0.tgz
+npm install -g ./jianying-blueprint-kit-0.5.0.tgz
 jianying-blueprint-kit --help
 which jianying-mcp
 
 # 或在 AI 的项目里作为依赖
-npm install ./jianying-blueprint-kit-0.4.0.tgz
+npm install ./jianying-blueprint-kit-0.5.0.tgz
 ```
 
 ```js

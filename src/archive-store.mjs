@@ -90,7 +90,7 @@ export async function createArchiveFromSnapshot({
   parentArchiveId = null,
   projectName = null,
   appVersion = '12.0.13780 (12.1.7-beta1)',
-  toolVersion = '0.4.0',
+  toolVersion = '0.5.0',
   expectedStateHash = null,
   resumeTempDir = null,
   readSourceStateHash = null,
