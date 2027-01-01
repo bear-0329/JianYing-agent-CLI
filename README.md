@@ -122,12 +122,23 @@ flowchart LR
 
 ### 安装与分发
 
+仓库不包含 `dist/` 安装包。请从 [v0.5.0 Release](https://github.com/bear-0329/JianYing-agent-CLI/releases/tag/v0.5.0) 下载 `jianying-blueprint-kit-0.5.0.tgz`，或克隆本仓库后从源码安装。
+
 ```bash
-npm install -g ./dist/jianying-blueprint-kit-0.5.0.tgz   # 提供 jianying-blueprint-kit 与 jianying-mcp
+# 从 v0.5.0 Release 下载安装包
+curl -L -o jianying-blueprint-kit-0.5.0.tgz https://github.com/bear-0329/JianYing-agent-CLI/releases/download/v0.5.0/jianying-blueprint-kit-0.5.0.tgz
+npm install -g ./jianying-blueprint-kit-0.5.0.tgz   # 提供 jianying-blueprint-kit 与 jianying-mcp
 jianying-blueprint-kit --help
 which jianying-mcp
 # 或作为项目依赖
-npm install ./dist/jianying-blueprint-kit-0.5.0.tgz
+npm install ./jianying-blueprint-kit-0.5.0.tgz
+
+# 或从本仓库源码安装
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .
+# 作为项目依赖
+npm install /path/to/JianYing-agent-CLI
 ```
 
 ### 30 秒上手：新草稿 → 外部直接编辑 → 导出（无内置 Agent）

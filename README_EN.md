@@ -93,12 +93,23 @@ flowchart LR
 
 ### Install
 
+The repository does not include a `dist/` package. Download `jianying-blueprint-kit-0.5.0.tgz` from the [v0.5.0 Release](https://github.com/bear-0329/JianYing-agent-CLI/releases/tag/v0.5.0), or clone this repository and install from source.
+
 ```bash
-npm install -g ./dist/jianying-blueprint-kit-0.5.0.tgz   # provides jianying-blueprint-kit and jianying-mcp
+# download the v0.5.0 release package
+curl -L -o jianying-blueprint-kit-0.5.0.tgz https://github.com/bear-0329/JianYing-agent-CLI/releases/download/v0.5.0/jianying-blueprint-kit-0.5.0.tgz
+npm install -g ./jianying-blueprint-kit-0.5.0.tgz   # provides jianying-blueprint-kit and jianying-mcp
 jianying-blueprint-kit --help
 which jianying-mcp
 # or as a project dependency
-npm install ./dist/jianying-blueprint-kit-0.5.0.tgz
+npm install ./jianying-blueprint-kit-0.5.0.tgz
+
+# or install from this repository's source
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .
+# as a project dependency
+npm install /path/to/JianYing-agent-CLI
 ```
 
 ### 30-second start: new draft → direct external edit → export
