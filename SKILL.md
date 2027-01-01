@@ -1,6 +1,6 @@
 ---
 name: jianying-blueprint-kit
-description: 驱动 macOS 剪映专业版（JianYing Pro 12，实测构建 13700）自动化建草稿、真实落盘编辑与导出 MP4。默认且推荐的编辑路径是外部 Agent 直接驱动剪映本地 videoeditor-service 原生运行时（DraftRuntimeClient + external-workflow，不调用内置 Studio Agent、不消耗 Agent 积分/模型）；NativeBridgeClient 负责建草稿/打开/预览/导出（其内置 Studio Agent 方法仅作兼容保留）；BlueprintKit 为需要授权 shell 的 lyra shadow 蓝图护栏/模板层。另提供零依赖标准 MCP stdio Server（jianying-mcp）与薄 CLI。需要 Node ≥18.17、安装剪映 Pro 12。
+description: 驱动 macOS 剪映专业版（JianYing Pro 12，实测 12.0.0 build 13700 至 12.1.7-beta1）自动化建草稿、真实落盘编辑与导出 MP4。默认且推荐的编辑路径是外部 Agent 直接驱动剪映本地 videoeditor-service 原生运行时（DraftRuntimeClient + external-workflow，不调用内置 Studio Agent、不消耗 Agent 积分/模型）；NativeBridgeClient 负责建草稿/打开/预览/导出（其内置 Studio Agent 方法仅作兼容保留）；BlueprintKit 为需要授权 shell 的 lyra shadow 蓝图护栏/模板层。另提供零依赖标准 MCP stdio Server（jianying-mcp）与薄 CLI。需要 Node ≥18.17、安装剪映 Pro 12。
 ---
 
 # jianying-blueprint-kit — 给 AI 执行者的操作手册（v0.5.0）
@@ -21,7 +21,7 @@ description: 驱动 macOS 剪映专业版（JianYing Pro 12，实测构建 13700
 
 ## 环境要求
 
-- macOS，剪映专业版已安装（默认 `/Applications/VideoFusion-macOS.app`；可用 `JIANYING_APP_PATH` 或 `DraftRuntimeClient` 的 `appPath` 覆盖）；编辑/导出时剪映主程序运行中，`GET /editor/state` `ready:true`。实测版本 12.0.0 build 13700。
+- macOS，剪映专业版已安装（默认 `/Applications/VideoFusion-macOS.app`；可用 `JIANYING_APP_PATH` 或 `DraftRuntimeClient` 的 `appPath` 覆盖）；编辑/导出时剪映主程序运行中，`GET /editor/state` `ready:true`。实测版本 12.0.0 build 13700 至 12.1.7-beta1。
 - Node.js ≥ 18.17（ESM；实测 node v22/v25）。
 - 原生桥 discovery 文件：默认 `$TMPDIR/infinite-canvas-native-bridge.json`（字段 `app,pid,port,token,version`）；可用 `new NativeBridgeClient({ discoveryPath })` 或环境变量 `JIANYING_NATIVE_BRIDGE_DISCOVERY` 覆盖。
 - 原生运行时由包自动拉起：剪映自带 `Contents/Frameworks/bun`、`Contents/Resources/canvas_agent/runtime/videoeditor-service.mjs`、`agent-runtime-addon-preload.mjs`、`Contents/Frameworks/videoeditor_addon.node`。首次启动/每个 `DraftRuntimeClient` 实例约 2–5 秒；socket 位于 `$TMPDIR/jianying-kit-ve-<pid>.sock`（过长时 `/tmp/jianying-kit-ve-<pid>.sock`），日志在 `$TMPDIR/jianying-blueprint-kit-videoeditor-<pid>.log`。
@@ -216,7 +216,7 @@ jianying-blueprint-kit status --ref local://my-draft
   1. `jianying_create_draft`（必填 `name`；可选 `draftId`、`timeoutMs`）——新建空草稿，不打开、不调用内置 Agent
   2. `jianying_inspect_draft`（必填 `projectId`；可选 `onlySubtitles`、`startMs`、`endMs`、`offset`、`limit`）——**只读查询**草稿画布、时长、素材、片段（含 `segId`/`xmlId`/文案与 `counts.subtitle`）及主草稿内容摘要 `stateHash`；零写入、不切换 UI
   3. `jianying_get_preview_state`（可选 `projectId`；返回 `preview.durationUs`）
-  4. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true、`dryRun` 默认 false）——**外部 Agent 直接编辑**：目标草稿必须未打开；**12 类结构化操作**（基础 6 类 + R2 原生字幕 6 类，外层 1–200 项）由原生 `videoeditor-service` 落盘，`dryRun:true` 时只做只读预检零写入；落盘后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
+  4. `jianying_edit_task`（必填 `projectId`、`operations`；可选 `openAfter` 默认 true、`dryRun` 默认 false）——**外部 Agent 直接编辑**：目标草稿必须未打开；**24 类结构化操作**（基础 6 类 + R2 原生字幕 6 类 + R4 转场 3 类 + R5 调色/滤镜/特效 9 类，外层 1–200 项）由原生 `videoeditor-service` 落盘，`dryRun:true` 时只做只读预检零写入；落盘后可选打开并返回 preview。不调用 `/editor/task`、不消耗内置 Agent 积分
   5. `jianying_export`（必填 `projectId`、`directory` 绝对路径；可选 `title`、`resolution`、`format`、`frameRate`、`outputs`、`timeoutMs`、`pollMs`）——先校验非空时间线，再导出并轮询
   6. `jianying_run_create_edit_and_export`（必填 `name`、`operations`、`directory`；可选 `draftId`、`title`、`resolution`、`format`、`frameRate`、`outputs`）——新建草稿 → 原生运行时直接编辑落盘 → 打开 → 校验 `preview.durationUs>0` → 导出 MP4 并轮询完成；返回 `{created,projectId,draftDir,edit,opened,preview,export,elapsedMs}`
   7. `jianying_list_materials`（必填 `projectId`；可选 `view`/`kind`/`status`/`filePath`/`assetRef`/`segId`/`offset`/`limit`/`expectedStateHash`）——**只读查询**文件/资源/使用三层关系及源区间并集
@@ -248,9 +248,9 @@ npm test   # 131 项全通过（含 R6-0 守卫与 R6 归档/校验/恢复/对�
 
 ## 已知实测坑与边界
 
-1. **内部私有协议**：`videoeditor-service` 的 socket 路径、握手字段、`edit` 操作名随剪映版本可能变化（实测 12.0.0 build 13700）。包内隔离在 `src/draft-runtime.mjs`；升级需回归，不匹配时抛 `DRAFT_RUNTIME_*` 错误而非静默降级。
+1. **内部私有协议**：`videoeditor-service` 的 socket 路径、握手字段、`edit` 操作名随剪映版本可能变化（实测 12.0.0 build 13700 至 12.1.7-beta1）。包内隔离在 `src/draft-runtime.mjs`；升级需回归，不匹配时抛 `DRAFT_RUNTIME_*` 错误而非静默降级。
 2. **草稿打开状态**：外部编辑期间目标草稿必须在剪映中**未打开**（编辑的是 canonical `draft_info.json`，打开时 App 持有 `.locked` 并可能覆盖）；工作流编辑落盘后再 `openDraft({confirmSwitch:true})` 打开，因此会切走当前打开草稿。已打开目标会抛 `DRAFT_IS_OPEN_IN_EDITOR`（附 `projectId`/`openProjectId`）。
-3. **媒体资源**：`add_video`/`add_image` 引用绝对路径素材，当前实现不搬迁/归档进草稿目录，跳过宿主 `hge` 的 media prepare；本机路径有效时剪映打开/导出正常。请保持素材文件原地可达；移动/删除源文件会导致草稿离线媒体。
+3. **媒体资源**：`add_video`/`add_audio`/`add_image` 引用绝对路径素材，当前实现不搬迁进草稿目录，跳过宿主 `hge` 的 media prepare；本机路径有效时剪映打开/导出正常。请保持素材文件原地可达；移动/删除源文件会导致草稿离线媒体。需要离线迁移时使用 R6 归档工作流。
 4. **文本布局与定点修改无损保持**：语义布局（`justify-self/align-self/padding-bottom`）在 headless 触发 `-100707 static-layout`；绝对布局模板已实测绕过，原生回读会归一化为 `align-self/justify-self=center; offset_y=...` 并省略 `max_width="-1" max_height="-1"`。若原地更新文本时不显式保留 `-1`，剪映 12.1.0 编译器会按默认 `max_width="80%" max_height="20%"` 触发 `scale="0.867857"` 缩小；当前 `updatePlainTextInXml` 已对无显式尺寸/缩放约束的 `<transform>` 自动补回 `max_width="-1" max_height="-1"`（已有显式约束的节点原样保留），实测同文案修改与连续往返均为 0 px 误差。透明 PNG（标准 8-bit RGBA 与索引色 PLTE+tRNS 均实测兼容）仍是花字/复杂排版的首选路线。
 5. **空时间线**：`start_export` 空时间线原生返回 409 `window_not_ready`/弹「无法导出，时间线为空」；内核在调用前用 `preview.durationUs<=0` 拦截为 `EMPTY_TIMELINE`。
 6. **`BlueprintKit` shadow 限制**：通过 `lyra-cli` 写入只落在 `<hub草稿>/.agent/w/<ref>/draft_info.json`，剪映 UI 看不到，无法直接导出；真实落盘必须走 `DraftRuntimeClient`/`runDirect*`（或兼容保留的旧内置 Studio Agent 路径）。
