@@ -35,9 +35,11 @@
 
 ## 简介
 
-**JianYing Agent CLI**（`jianying-blueprint-kit`）是一套零依赖的 Node.js 工具包（内核库 + 薄 CLI + 标准 MCP stdio Server），用于自动化驱动 macOS 剪映专业版（实测版本：**12.0.0 build 13700**）。
+**JianYing Agent CLI**（`jianying-blueprint-kit`）是一套零依赖的 Node.js 工具包（内核库 + 薄 CLI + 标准 MCP stdio Server），用于自动化驱动 macOS 剪映专业版（实测版本：**12.0.0 build 13700** 至 **12.1.7-beta1**）。
 
 v0.4.0 起，默认编辑路径已从“把自然语言 prompt 提交给剪映内置 Studio Agent”切换为：**调用方自己的 Agent 决策，直接驱动剪映自带的本地 `videoeditor-service` 原生编辑运行时**，把结构化操作写成真实草稿并通过剪映原生导出 MP4。全程**不调用 `POST /editor/task`、不经过内置 Studio Agent、不消耗剪映 Agent 积分或模型额度**。
+
+**v0.5.0**（里程碑 R1–R6）将工具包扩展为 **17 个 MCP 工具**、**24 类结构化时间线操作**、**131 项单元测试**，并提供完整的工程归档、离线校验、可续作恢复与语义版本对比。
 
 ## 核心特性
 
@@ -56,7 +58,7 @@ v0.4.0 起，默认编辑路径已从“把自然语言 prompt 提交给剪映�
 ```mermaid
 flowchart LR
     subgraph YOUR["你的外部 Agent（任意 LLM/规则/编排）"]
-        A["决定操作: add_video / add_image / add_text"]
+        A["决定操作: 24 类结构化 operations 或归档/恢复工作流"]
     end
 
     subgraph WF["external-workflow.mjs · 直接编辑编排（无内置 Agent）"]
@@ -91,7 +93,7 @@ flowchart LR
 | `src/native-bridge.mjs`<br>`NativeBridgeClient` | 真实草稿创建、打开、状态/预览读取、`startExport` 导出；另保留旧内置 Studio Agent 方法用于兼容 | MCP/CLI 不调用其内置 Agent 方法 |
 | `src/blueprint-kit.mjs`<br>`BlueprintKit` | 辅助 lyra shadow 护栏、`err_code`+回读断言、选段/计划/模板构造 | 只写 shadow workspace，不能单独作为导出前落盘 |
 | `src/cli.mjs` | 薄 CLI（JSON 输出）；直接编辑主命令 + 辅助 blueprint 命令 + `export` | 不再接受 `--prompt` 调用内置 Agent |
-| `src/mcp.mjs` | 零依赖 MCP stdio Server；6 个真实草稿工具（含支持过滤/分页的只读 `jianying_inspect_draft`）；编辑类工具用 12 类结构化 `operations` | 不暴露 shadow/blueprint 工具；不调用内置 Agent |
+| `src/mcp.mjs` | 零依赖 MCP stdio Server；17 个真实草稿工具；编辑类工具用 24 类结构化 `operations` | 不暴露 shadow/blueprint 工具；不调用内置 Agent |
 | `src/subtitle-srt.mjs` / `src/subtitle-xml.mjs` | 严格 UTF-8 SRT 解析/序列化与原生 `<subtitle>` XML 构造、定点修改、删除、样式校验和只读预检计划 | 不以 `<text>` 模拟字幕；不写 `time.speed`；不触碰模板/关键词/局部花字字幕 |
 | `src/material-inventory.mjs` / `src/material-audit.mjs` / `src/native-catalog.mjs` | R3/R4-A0 三层素材关系解析、健康探测/内容去重、只读改绑计划、span 级 `ref` 改绑、严格精确资源绑定校验与脱敏原生资源检索 | 不删除/移动用户文件；不输出签名 URL；绝无 `assets[0]` 兜底；不凭 ID 宣称 `available` |
 | `src/transition-xml.mjs` / `src/transition-plan.mjs` | R4 原生 `<transition>` 解析、切点表构造、span 级 add/update/remove、批次规划、请求级 `expectedStateHash` 护栏与去重绑定计算 | 不以预渲染/叠层冒充原生转场；不增加主轨总时长；不推断未验证的 `<multi>` 切点 |
@@ -114,7 +116,7 @@ flowchart LR
 
 ### 环境要求
 
-- macOS，剪映专业版 12 已安装（默认 `/Applications/VideoFusion-macOS.app`，可用 `JIANYING_APP_PATH` 或 `appPath` 覆盖）；编辑/导出时剪映主程序运行中且 `/editor/state` `ready:true`（实测 12.0.0 build 13700）。
+- macOS，剪映专业版 12 已安装（默认 `/Applications/VideoFusion-macOS.app`，可用 `JIANYING_APP_PATH` 或 `appPath` 覆盖）；编辑/导出时剪映主程序运行中且 `/editor/state` `ready:true`（实测 12.0.0 build 13700 至 12.1.7-beta1）。纯离线 `verify-archive` 与单元测试不需要启动剪映。
 - Node.js ≥ 18.17（ESM）。
 - 原生桥 discovery 文件：默认 `$TMPDIR/infinite-canvas-native-bridge.json`（`{port,token,...}`）；可用 `new NativeBridgeClient({ discoveryPath })` 或 `JIANYING_NATIVE_BRIDGE_DISCOVERY` 覆盖。
 - 草稿根目录默认 `~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft`；可用 `JIANYING_DRAFTS_ROOT` 或 workflow `draftsRoot` / CLI `--drafts-root` / `--draft-dir` 覆盖。
@@ -122,12 +124,23 @@ flowchart LR
 
 ### 安装与分发
 
+仓库不包含 `dist/` 安装包。请从 [v0.5.0 Release](https://github.com/bear-0329/JianYing-agent-CLI/releases/tag/v0.5.0) 下载 `jianying-blueprint-kit-0.5.0.tgz`，或克隆本仓库后从源码安装。
+
 ```bash
-npm install -g ./dist/jianying-blueprint-kit-0.5.0.tgz   # 提供 jianying-blueprint-kit 与 jianying-mcp
+# 从 v0.5.0 Release 下载安装包
+curl -L -o jianying-blueprint-kit-0.5.0.tgz https://github.com/bear-0329/JianYing-agent-CLI/releases/download/v0.5.0/jianying-blueprint-kit-0.5.0.tgz
+npm install -g ./jianying-blueprint-kit-0.5.0.tgz   # 提供 jianying-blueprint-kit 与 jianying-mcp
 jianying-blueprint-kit --help
 which jianying-mcp
 # 或作为项目依赖
-npm install ./dist/jianying-blueprint-kit-0.5.0.tgz
+npm install ./jianying-blueprint-kit-0.5.0.tgz
+
+# 或从本仓库源码安装
+git clone https://github.com/bear-0329/JianYing-agent-CLI.git
+cd JianYing-agent-CLI
+npm install -g .
+# 作为项目依赖
+npm install /path/to/JianYing-agent-CLI
 ```
 
 ### 30 秒上手：新草稿 → 外部直接编辑 → 导出（无内置 Agent）
@@ -166,13 +179,36 @@ const task = await runDirectEditTask({ projectId, operations: [{ type: 'add_text
 
 ### 结构化操作 `operations`
 
+外层 1–200 项，共 24 类，按顺序执行。完整参数说明与 `SKILL.md` 一致。
+
 | type | 必填 | 可选（默认值） | 说明 |
 |---|---|---|---|
-| `add_video` | `path` 绝对存在文件 | — | 把完整源视频追加到主轨 |
-| `add_image` | `path` 绝对存在文件 | `startMs`(0)、`durationMs`(3000) | 叠加到 `multi` 轨；透明标题建议整画布 PNG（如 1080×1920）；原生回读会归一化为居中铺满 |
+| `set_canvas` | `width`、`height`（整数 ≥16） | — | 显式设置草稿画布尺寸 |
+| `add_video` | `path` 绝对存在文件 | `materialStartMs`(0)、`durationMs`(素材时长) | 首段建主轨；后续段按顺序追加到 `<main>`。空草稿第一段默认使用完整源视频；若传入 `materialStartMs`/`durationMs` 会裁切该段。后续追加片段同样支持这两个可选参数。无法从素材判断时长且未安装 ffprobe 时需显式传入 `durationMs` |
+| `add_audio` | `path` 绝对存在文件 | `startMs`(0)、`durationMs`(素材时长)、`materialStartMs`(0)、`volume`(100)、`fadeInMs`(0)、`fadeOutMs`(0)、`keyframes` | 添加到 `multi` 轨的独立音频。`volume` 范围 0–1000（100 为原声）；`keyframes` 为 `[{timeMs, volume}]`。未传时长时取素材时长，并按素材剩余长度裁剪 |
+| `add_image` | `path` 绝对存在文件 | `startMs`(0)、`durationMs`(3000)、`fadeInMs`(0)、`fadeOutMs`(0) | 叠加到 `multi` 轨；透明标题建议整画布 PNG（如 1080×1920）；原生回读会归一化为居中铺满。淡入淡出通过 alpha 关键帧实现 |
 | `add_text` | `text` 非空字符串 | `startMs`(0)、`durationMs`(3000)、`size`(12)、`color`("#FFFFFF")、`bold`(true)、`x`(0)、`y`(0.32)、`scale`(1)、`rotation`(0) | 绝对布局文字，避开 `-100707 static-layout`；原生回读归一化为 `offset_y="16%"`（`y=0.32`），按文本断言 |
+| `update_text` | `target`（`{segId?,xmlId?,text?}`）、`newText` | `expectedText`、`expectedStateHash` | 定点修改单条已有普通单 `sub` `<text>` 文案；对省略了尺寸上限的语义 `<transform>` 自动保留 `max_width="-1" max_height="-1"` |
+| `import_subtitles` | `srtText` 或 `cues`（二选一） | `style`、`onDuplicate`（`reject`\|`skip`）、`allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 集合式批量导入真实原生 `<subtitle>`；不受外层 200 项限制，支持 600+ 条一次落盘 |
+| `update_subtitle` | `target`（`{segId?,xmlId?}`）+ 至少一个修改项 | `text`、`startMs`、`endMs`、`style`、`expectedText`、`expectedStartMs`、`expectedEndMs`、`allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 原地修改单条原生 `<subtitle>` |
+| `shift_subtitles` | `segIds`、`offsetMs`（非 0 整数） | `allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 批量按 `segId` 平移多条原生字幕时间 |
+| `delete_subtitles` | `segIds` | `expectedStateHash` | 批量按 `segId` 删除原生字幕 |
+| `replace_subtitles` | `segIds` + `srtText` 或 `cues` | `style`、`allowOverlap`、`allowOutOfBounds`、`expectedStateHash` | 局部集合式替换指定原生字幕，允许条数变化 |
+| `set_subtitle_style` | `segIds`、`style` | `expectedStateHash` | 批量对原生字幕应用样式补丁 |
+| `add_transition` | `leftSegId`、`rightSegId`、`platformResourceId`（字符串）、`durationMs` | `resourceType`、`keyword`、`expectedStateHash` | 在主轨相邻 `<video>` 切点添加真实原生 `<transition>`，不增加主轨总时长 |
+| `update_transition` | `leftSegId`、`rightSegId` + 至少一个修改项 | `durationMs`、`platformResourceId`、`resourceType`、`keyword`、`expectedDurationMs`、`expectedPlatformResourceId`、`expectedStateHash` | 修改已有原生转场的时长和/或资源 |
+| `remove_transition` | `leftSegId`、`rightSegId` | `expectedDurationMs`、`expectedPlatformResourceId`、`expectedStateHash` | 移除切点原生转场。已有工程上的 R4/R5 写操作必填请求级唯一非空 `expectedStateHash` |
+| `set_adjustments` | `segIds`、`patch`、`expectedStateHash` | — | 局部修改原生 `<adjust>`（16 个官方字段）；`exposure` 以 `UNSUPPORTED_ADJUST_FIELD` 拒绝 |
+| `reset_adjustments` | `segIds`、`fields`、`expectedStateHash` | — | 将指定 `<adjust>` 字段清零 |
+| `copy_adjustments` | `sourceSegId`、`targetSegIds`、`fields`、`expectedStateHash` | `missingFieldPolicy`（`preserve`\|`reset`） | 按字段白名单复制基础调色 |
+| `add_filter` | `platformResourceId`、`expectedStateHash` + `hostSegId`（clip）或 `startMs`/`durationMs`（range） | `scope`、`intensity`(0–100)、`keyword` | 精确绑定并挂载原生 `<filter>` |
+| `update_filter` | `expectedStateHash` + 目标（`hostSegId` 或 `segId`） | `scope`、`intensity`、`platformResourceId`、`expectedPlatformResourceId`、`keyword`、`startMs`、`durationMs` | 更新原生滤镜强度、时段或资源 |
+| `remove_filter` | `expectedStateHash` + 目标（`hostSegId` 或 `segId`） | `scope`、`expectedPlatformResourceId` | 移除指定原生滤镜 |
+| `add_effect` | `platformResourceId`、`expectedStateHash` + `hostSegId`（clip）或 `startMs`/`durationMs`（range） | `scope`、`applyType`、`sliderParams`、`startMs`/`durationMs`、`keyword` | 精确绑定并挂载原生 `<effect>`；禁用通用 `intensity`。剪映 12.1 中独立 `<multi><effect apply_type="main">` 会模糊叠加层，需保持清晰时用 `scope:"clip"` |
+| `update_effect` | `expectedStateHash` + 目标（`hostSegId` 或 `segId`） | `scope`、`applyType`、`sliderParams`、`platformResourceId`、`expectedPlatformResourceId`、`keyword`、`startMs`、`durationMs` | 更新原生特效滑杆、范围或资源 |
+| `remove_effect` | `expectedStateHash` + 目标（`hostSegId` 或 `segId`） | `scope`、`expectedPlatformResourceId` | 移除指定特效实例 |
 
-限制：`operations` 为非空数组，外层最多 200 项（共 24 类：基础 6 类 `set_canvas` / `add_video` / `add_audio` / `add_image` / `add_text` / `update_text` + R2 原生字幕 6 类 `import_subtitles` / `update_subtitle` / `shift_subtitles` / `delete_subtitles` / `replace_subtitles` / `set_subtitle_style` + R4 原生转场 3 类 `add_transition` / `update_transition` / `remove_transition` + R5 调色/滤镜/特效 9 类 `set_adjustments` / `reset_adjustments` / `copy_adjustments` / `add_filter` / `update_filter` / `remove_filter` / `add_effect` / `update_effect` / `remove_effect`）；单条 `import_subtitles`/`replace_subtitles` 内可携带任意条字幕（如 600 条一次落盘）。路径必须绝对且文件存在；未知 type/字段或非法数值抛 `INVALID_OPERATIONS`（MCP 层转为 `INVALID_ARGUMENTS`）。需要离线迁移或跨目录搬运时，请使用 R6 归档工作流（`plan-archive` / `create-archive` / `verify-archive` / `restore-archive`）。
+限制：`operations` 为非空数组，外层最多 200 项；单条 `import_subtitles`/`replace_subtitles` 内可携带任意条字幕（如 600 条一次落盘）。路径必须绝对且文件存在；未知 type/字段或非法数值抛 `INVALID_OPERATIONS`（MCP 层转为 `INVALID_ARGUMENTS`）。需要离线迁移或跨目录搬运时，请使用 R6 归档工作流（`plan-archive` / `create-archive` / `verify-archive` / `restore-archive`）。
 
 ### 直接使用 `DraftRuntimeClient`
 
@@ -184,7 +220,9 @@ try {
   const opened = await runtime.openDraft({ draftDir: '/Users/.../com.lveditor.draft/<draft>' });
   // opened: {sessionId, draftDir, draftInfoPath, workspaceDir, draftRef, revision, baseRevision, segmentCount, xml, sync}
   await runtime.addVideo({ path: '/abs/main.mp4' });
-  await runtime.addImage({ path: '/abs/title.png', startMs: 0, durationMs: 3000 });
+  await runtime.setCanvasSize({ width: 1080, height: 1920 });
+  await runtime.addAudio({ path: '/abs/bgm.mp3', startMs: 0, volume: 40, fadeInMs: 500, fadeOutMs: 800 });
+  await runtime.addImage({ path: '/abs/title.png', startMs: 0, durationMs: 3000, fadeInMs: 300, fadeOutMs: 300 });
   await runtime.addText({ text: '标题', durationMs: 3000, size: 12, color: '#FFFFFF', y: 0.32 });
   console.log(runtime.getSessionInfo(), runtime.readXml());
   await runtime.sync();
@@ -283,7 +321,7 @@ jianying-blueprint-kit status --ref local://my-draft
 | `start()` / `close()` | 启动并等待 health `ready:true, editOperationProtocol:1`；关闭会话/gateway/子进程/socket |
 | `openDraft({draftDir, workspaceDir?})` | 校验目录、初始化 workspace 5 文件、`player/create`、`player/load`、`syncBlueprint`；返回会话信息与 XML |
 | `sync()` / `refreshSession()` / `closeSession()` | 重新 sync / destroy+reopen / 销毁会话 |
-| `runCommand(args,{expectedRevision?,timeoutMs?})` / `inspectDraft` / `setCanvasSize` / `addVideo` / `addAudio` / `addImage` / `addText` / `updateText` / `applyBatch` | 嵌入 Lyra 命令、只读查询与 6 类结构化操作（含真实 `commitStats`、落盘、镜像告警与回读校验） |
+| `runCommand(args,{expectedRevision?,timeoutMs?})` / `inspectDraft` / `setCanvasSize` / `addVideo` / `addAudio` / `addImage` / `addText` / `updateText` / `applyBatch` | 嵌入 Lyra 命令、只读查询与结构化操作（含真实 `commitStats`、落盘、镜像告警与回读校验）；完整 24 类操作由 `applyBatch` / 工作流执行 |
 | `readXml()` / `readTargetXml()` / `getSessionInfo()` | 读取 `current_draft.xml` / `target_draft.xml` / `{sessionId,draftDir,draftRef,workspaceDir,revision,baseRevision,segmentCount,needsRefresh}` |
 | `initBlueprintWorkspace(dir)`、`buildOverlayImageXml(...)`、`buildAbsoluteTextXml(...)` | workspace 模板与 XML 片段构造 |
 | `VideoEditorGateway(endpoint,{jobTimeoutMs?,pollMs?,onDebug?})` | 底层 Unix socket JSONL 客户端：`getHealth()` / `request(domain,operation,params,opts)` / `runEditJob(operation,targetId,params,opts)` / `close()` |
@@ -387,9 +425,9 @@ const readback = await kit.readNative('local://my-draft');
 
 ## 已知限制与实测边界
 
-1. **内部私有协议（版本敏感）**：`videoeditor-service` 的 socket 名、握手字段、`edit` 操作名均为剪映 12.0.0 build 13700 的实测实现；升级剪映可能变化。协议隔离在 `src/draft-runtime.mjs`，不匹配时抛 `DRAFT_RUNTIME_*` 错误，不会静默回退到内置 Agent。
+1. **内部私有协议（版本敏感）**：`videoeditor-service` 的 socket 名、握手字段、`edit` 操作名已在剪映 12.0.0 build 13700 至 12.1.7-beta1 实测；升级剪映可能变化。协议隔离在 `src/draft-runtime.mjs`，不匹配时抛 `DRAFT_RUNTIME_*` 错误，不会静默回退到内置 Agent。
 2. **编辑期间草稿必须关闭**：外部服务的写入目标是 canonical `draft_info.json`（剪映打开时持有 `.locked` 并可能覆盖）。工作流要求目标草稿当前未在编辑器打开（否则 `DRAFT_IS_OPEN_IN_EDITOR`），先编辑落盘再用 `openDraft({confirmSwitch:true})` 打开，因此会切换当前打开的草稿；如需保留用户当前草稿，请先确认/切换或使用新建草稿流程。
-3. **素材路径**：当前 `add_video`/`add_image` 直接引用绝对路径素材，不搬迁到草稿目录、跳过宿主 `hge` 的 media prepare；本机路径有效时打开/导出正常。请保持素材文件原地可达；移动/删除源文件会使草稿离线媒体。后续可扩展资源归档导入。
+3. **素材路径**：当前 `add_video`/`add_audio`/`add_image` 直接引用绝对路径素材，不搬迁到草稿目录、跳过宿主 `hge` 的 media prepare；本机路径有效时打开/导出正常。请保持素材文件原地可达；移动/删除源文件会使草稿离线媒体。需要离线迁移或跨目录搬运时，使用 R6 归档工作流。
 4. **文本归一化**：绝对布局写入不触发 `-100707`，但原生回读会归一化为 `align-self/justify-self="center"`、`offset_y="16%"`（`y=0.32`）；不要按像素断言，按解码文本校验。透明 PNG 标题贴图是最稳的排版路线。
 5. **空时间线**：`preview.durationUs<=0` 在调用 `start_export` 前被拦截为 `EMPTY_TIMELINE`（原生空时间线会 409 `window_not_ready` / 弹窗）。
 6. **BlueprintKit shadow 存储**：`lyra-cli` 仅写 `<hub草稿>/.agent/w/<ref>/draft_info.json`，剪映 UI 看不到、不能直接导出；真实落盘走 `DraftRuntimeClient`/`runDirect*`。
@@ -399,19 +437,39 @@ const readback = await kit.readNative('local://my-draft');
 ## 测试
 
 ```bash
-npm test   # 131 项全部通过（无需启动剪映，含 R6-0 守卫与 R6 归档/校验/恢复/对比测试）
+npm test   # 13 个测试文件、131 项全部通过（无需启动剪映，含 R6-0 守卫与 R6 归档/校验/恢复/对比测试）
 ```
 
+- `test/draft-xml.test.mjs`（5 项）：只读 blueprint XML 解析、`stateHash`、定点文字目标消歧与 `update_text` XML 改写。其中历史 `poc-blueprint2` 样本测试依赖仓库外的 `jianying-mcp-recon` 目录。
+- `test/subtitle-r2.test.mjs`（8 项）：SRT 解析/序列化、原生 `<subtitle>` XML、批量导入/修改/平移/删除/替换/样式，以及 600 条规模边界。
+- `test/material-r3.test.mjs`（9 项）：三层素材清单、健康检查与去重、改绑计划/执行、原生资源检索与精确绑定。其中历史 E1/E2 样本测试依赖仓库外的 `jianying-mcp-recon` 目录。
+- `test/transition-r4-a0.test.mjs`（6 项）：19 位平台资源 ID 字符串校验、`availabilityStatus` 不凭 ID 宣称可用、精确绑定与负例零写入。
+- `test/transition-r4.test.mjs`（6 项）：原生 `<transition>` 解析/改写、切点规划、混合批次提交与故障注入。
+- `test/r5-closeout.test.mjs`（2 项）：R5-0.1 请求级 `expectedStateHash` 守卫，以及 R5-0.2 转场切点全量回读校验。
+- `test/visual-r5.test.mjs`（5 项）：调色字段、滤镜/特效滑杆、视觉规划与混合批次提交。
+- `test/r6-closeout.test.mjs`（4 项）：独立 `apply_type="main"` 特效隔离、滑杆单位换算、有理数帧率与改绑三元身份守卫。
+- `test/archive-r6.test.mjs`（4 项）：归档去重与原子发布、离线校验、多时间线/缺素材拦截、恢复续作与版本对比。
 - `test/blueprint-kit.test.mjs`（26 项）：`FakeExecutor` 模拟 `lyra-cli` 信封 + fake fetch 模拟原生桥 HTTP，覆盖 `BlueprintKit`、`NativeBridgeClient` 基础/旧内置 Agent 方法、`startExport`、空时间线拦截等。
-- `test/draft-runtime.test.mjs`（8 项）：workspace 模板/XML builders；`VideoEditorGateway` 对 fake Unix socket 服务的 lane 握手、job submit/summary/result/ack 协议、失败/超时/连接错误；`DraftRuntimeClient` 用内存 gateway 模拟原生行为，覆盖 open/sync、`addVideo`+`addImage`+`addText` 落盘与回读、refreshSession、错误码/参数校验。
-- `test/external-workflow.test.mjs`（10 项）：operations/exportOptions 校验、草稿目录解析（分页 projectId / 路径穿越拦截）、已打开草稿拒绝、按顺序应用并关闭 runtime、openAfter 分支、编辑+打开+预览+导出全流程、空时间线/非法导出参数前置拦截、create→edit→open→export。
-- `test/mcp.test.mjs`（19 项）：MCP 协议（initialize/notifications/ping/tools list 全 schema/tools call）、直接编辑 runtime 注入测试（无内置 Agent 调用）、参数校验 `INVALID_ARGUMENTS`、运行时错误透传、JSON-RPC batch/error、内存流与真实子进程 stdio 往返。
+- `test/draft-runtime.test.mjs`（17 项）：workspace 模板/XML builders；`VideoEditorGateway` 协议；`DraftRuntimeClient` 的 open/sync、画布/音视频/图片/文字落盘与回读、12.1 时间线路径、`stateHash` 与批量提交。
+- `test/external-workflow.test.mjs`（15 项）：operations/exportOptions 校验、草稿目录解析、已打开草稿拒绝、直接编辑/打开/预览/导出全流程，以及 `update_text` 与批量路径。
+- `test/mcp.test.mjs`（24 项）：MCP 协议、17 个工具 schema、直接编辑/检查/字幕/素材/归档工具、参数校验、运行时错误透传与 stdio 往返。
 
 ## 项目结构
 
 ```text
 assets/hero-banner.jpg         仓库顶部视觉横幅
 src/draft-runtime.mjs          DraftRuntimeClient / VideoEditorGateway / workspace 模板与 XML builders
+src/draft-xml.mjs              只读 blueprint XML 解析、canonical stateHash、有理数帧率
+src/subtitle-srt.mjs           严格 SRT 解析/序列化
+src/subtitle-xml.mjs           原生 <subtitle> XML 构造、定点修改、规划与样式
+src/material-inventory.mjs     三层素材清单（文件 / 资源 / 片段使用与源区间）
+src/material-audit.mjs         quick/deep 健康检查、去重、改绑计划与三元身份守卫
+src/native-catalog.mjs         无状态脱敏资源检索与严格精确绑定
+src/transition-xml.mjs         原生 <transition> 解析与 span 级 XML 改写
+src/transition-plan.mjs        转场切点校验与批次去重绑定规划
+src/color-adjustment.mjs       16 字段 <adjust> 解析/校验，保留嵌套 <hsl>
+src/visual-effects.mjs         <filter>/<effect> 解析、单位换算与声明滑杆校验
+src/visual-plan.mjs            视觉规划（强制 UNSUPPORTED_EFFECT_SCOPE_ISOLATION）
 src/external-workflow.mjs      直接编辑 + 打开 + 导出编排；operations 校验；草稿目录解析
 src/native-bridge.mjs          原生桥：建草稿、打开/切换、preview、listProjects、导出；兼保留旧内置 Agent 方法
 src/blueprint-kit.mjs          蓝图状态机、XML / Selection 片段构造与护栏（shadow 辅助层）
@@ -424,10 +482,19 @@ src/archive-restore.mjs        R6-C/D 幂等 5 阶段恢复与续作（主轨播
 src/archive-compare.mjs        R6-D/F 归档版本（V1/V2）与源/恢复工程语义差异对比
 src/mcp.mjs                    标准 MCP stdio Server（jianying-mcp；17 个真实草稿工具；24 类编辑操作；零依赖）
 src/errors.mjs                 BlueprintKitError 定义
+test/draft-xml.test.mjs        5 项只读 XML / stateHash / 定点文字测试
+test/subtitle-r2.test.mjs      8 项原生字幕测试
+test/material-r3.test.mjs      9 项素材清单、审计、改绑与资源检索测试
+test/transition-r4-a0.test.mjs 6 项原生资源精确绑定测试
+test/transition-r4.test.mjs    6 项原生转场测试
+test/r5-closeout.test.mjs      2 项 R5 状态哈希与切点回读测试
+test/visual-r5.test.mjs        5 项调色/滤镜/特效测试
+test/r6-closeout.test.mjs      4 项 R6-0 视觉范围、帧率与改绑守卫测试
+test/archive-r6.test.mjs       4 项工程归档/校验/恢复/对比测试
 test/blueprint-kit.test.mjs    26 项内核单元测试（NativeBridgeClient / BlueprintKit）
-test/draft-runtime.test.mjs    8 项直接运行时/网关/客户端测试
-test/external-workflow.test.mjs 10 项外部编辑工作流测试
-test/mcp.test.mjs              19 项 MCP 协议、工具、参数校验与 stdio 往返测试
+test/draft-runtime.test.mjs    17 项直接运行时/网关/客户端测试
+test/external-workflow.test.mjs 15 项外部编辑工作流测试
+test/mcp.test.mjs              24 项 MCP 协议、工具、参数校验与 stdio 往返测试
 examples/                      透明 PNG 标题贴图生成器与示例
 SKILL.md / AGENTS.md           给 AI Agent 的操作手册与入口指令
 README.md / README_EN.md       中文 / 英文参考
